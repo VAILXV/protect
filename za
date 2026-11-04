@@ -1,1 +1,461 @@
+-- blacktop2v2.lua - the 2v2 BLACKTOP duo (skinnydude + KatanaVll). No AI play: the game ends
+-- when the leaver goes, so this only handles the lobby and leaving.
+--   skinnydude (Host): owns the party, invites KatanaVll, picks 2v2, readies up once KatanaVll
+--     is in the party. In the game: back to the lobby when it's over.
+--   KatanaVll (Leaver): follows skinnydude to his lobby server (by JobId), joins his party,
+--     readies up, and leaves the game LeaveDelay seconds after the intro starts.
+-- Same file on both accounts; put it in auto-execute. Full old version (with the AI):
+-- blacktop2v2_full_backup.lua.
 
+-- ==============================================================================================
+-- ANTI-AFK (every account, no UI). Roblox kicks after 20 min idle; when it fires Idled, send a
+-- fake right click. Guarded so a reload or the other court script doesn't connect it twice.
+-- ==============================================================================================
+task.spawn(function()
+	local env = (getgenv and getgenv()) or _G
+	if env.__antiAfkOn then return end
+	env.__antiAfkOn = true
+	local Players = game:GetService("Players")
+	local VirtualUser = game:GetService("VirtualUser")
+	local player = Players.LocalPlayer
+	while not player do task.wait(0.5); player = Players.LocalPlayer end
+	player.Idled:Connect(function()
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end)
+end)
+
+-- CONFIG. The editable settings come from the readable header on top of this file
+-- (getgenv().__DUO2v2), set by whoever runs it. The rest are baked in here so that, once this
+-- body is run through Luraph, they're hidden. Fallbacks apply if the header leaves one out.
+local CONFIG = {}
+do
+	local pub = getgenv and getgenv().__DUO2v2
+	if type(pub) == "table" then for k, v in pairs(pub) do CONFIG[k] = v end end
+end
+-- hidden settings (obfuscated)
+CONFIG.QueuePlace = 78438427735992          -- the blacktop lobby
+CONFIG.QueueMode = "2v2"
+CONFIG.ScriptFile = "blacktop2v2.lua"       -- reloaded from the workspace after every teleport
+CONFIG.HostFile = "blacktop2v2_host.json"   -- the host's server (place + JobId), for the leaver
+-- post the post-game breakdown here after every game ("" = off); leaving waits WebhookWait seconds
+CONFIG.Webhook = "https://discord.com/api/webhooks/1298088143249080370/0emiW--MIYcvwsxvtALFkaJtgaEKx21KcIDgDwRJOL8FI14ZimVWWMb1SBxfXssERPua"
+CONFIG.WebhookWait = 10
+CONFIG.LogFile = "courtai2_log.txt"
+-- editable settings, with fallbacks (the header overrides these)
+CONFIG.Host = CONFIG.Host or "skinnydude"
+CONFIG.Leaver = CONFIG.Leaver or "KatanaVll"
+CONFIG.LeaveDelay = CONFIG.LeaveDelay or 1
+CONFIG.LeaveTimeout = CONFIG.LeaveTimeout or 120
+CONFIG.QueueDelay = CONFIG.QueueDelay or 4
+CONFIG.InviteEvery = CONFIG.InviteEvery or 8
+CONFIG.ReadyKeep = CONFIG.ReadyKeep or 20
+CONFIG.HostFresh = CONFIG.HostFresh or 30
+CONFIG.FollowRetry = CONFIG.FollowRetry or 25
+CONFIG.GameOverDelay = CONFIG.GameOverDelay or 3
+
+local function log(s, isWarn)
+	(isWarn and warn or print)(s)
+	if CONFIG.LogFile then
+		local line = os.date("%X ") .. s .. "\n"
+		if not pcall(appendfile, CONFIG.LogFile, line) then pcall(writefile, CONFIG.LogFile, line) end
+	end
+end
+local function waitChild(parent, name, timeout)
+	local start = os.clock()
+	while true do
+		local c = parent:FindFirstChild(name)
+		if c then return c end
+		if timeout and os.clock() - start >= timeout then return nil end
+		task.wait(0.1)
+	end
+end
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+local Players = game:GetService("Players")
+while not Players.LocalPlayer do task.wait() end
+local me = Players.LocalPlayer
+local role = (me.Name == CONFIG.Host and "host") or (me.Name == CONFIG.Leaver and "leaver") or nil
+if not role then return end -- not one of the duo
+
+-- only the newest copy runs (auto-execute + teleport reload both start on every join)
+local GEN = (getgenv().__duoGen or 0) + 1
+getgenv().__duoGen = GEN
+local function dead() return getgenv().__duoGen ~= GEN end
+
+-- reload this file after the next teleport (queued on every load: duplicates are harmless,
+-- only the newest copy runs)
+do
+	local q = queue_on_teleport or queueonteleport
+	if q then
+		getgenv().__duoQueued = true
+		pcall(q, 'task.wait(4) local ok, f = pcall(readfile, "' .. CONFIG.ScriptFile .. '") '
+			.. 'if ok and f then local fn = loadstring(f, "=' .. CONFIG.ScriptFile .. '") if fn then fn() end end')
+	end
+end
+
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local services = waitChild(waitChild(game:GetService("ReplicatedStorage"), "Aero"), "AeroRemoteServices")
+
+local function nameOf(p)
+	if typeof(p) == "Instance" or type(p) == "table" then return p.Name end
+	return tostring(p)
+end
+local function partyHas(party, name)
+	for _, p in ipairs(type(party) == "table" and party.Players or {}) do
+		if nameOf(p) == name then return true end
+	end
+	return false
+end
+-- the game's own client framework (its PartyService wraps the invite/join/leave remotes)
+local function getAero(timeout)
+	local start = os.clock()
+	while true do
+		local ok, a = pcall(function() return getrenv()._G.Aero end)
+		if ok and type(a) == "table" and a.Services and a.Services.PartyService then return a end
+		if timeout and os.clock() - start > timeout then return nil end
+		task.wait(0.5)
+	end
+end
+local function getParty()
+	local f = services:FindFirstChild("PartyService") and services.PartyService:FindFirstChild("getParty")
+	if not f then return nil end
+	local ok, p = pcall(f.InvokeServer, f)
+	return ok and type(p) == "table" and p or nil
+end
+local function readHost()
+	local ok, s = pcall(readfile, CONFIG.HostFile)
+	if not ok or not s then return nil end
+	local ok2, t = pcall(HttpService.JSONDecode, HttpService, s)
+	if not ok2 or type(t) ~= "table" then return nil end
+	if os.time() - (tonumber(t.time) or 0) > CONFIG.HostFresh then return nil end
+	return t
+end
+
+-- host: publish this server so the leaver can follow
+if role == "host" and not getgenv().__duoHostWriter then
+	getgenv().__duoHostWriter = true
+	task.spawn(function()
+		while true do
+			pcall(writefile, CONFIG.HostFile, HttpService:JSONEncode({ place = game.PlaceId, job = game.JobId, time = os.time() }))
+			task.wait(5)
+		end
+	end)
+end
+
+-- ==============================================================================================
+-- LOBBY
+-- ==============================================================================================
+if game.PlaceId == CONFIG.QueuePlace then
+	local queue = waitChild(services, "QueueService")
+	local ready = waitChild(queue, "Ready")
+	local selectMode = waitChild(queue, "SelectMode", 10)
+	local readied, lastReady = false, 0
+	local function setReady(on)
+		local ok, res, msg = pcall(ready.InvokeServer, ready, on)
+		lastReady = os.clock()
+		if on then
+			if ok and res then
+				if not readied then log("[Duo] readied up") end
+				readied = true
+			else
+				readied = false
+				log("[Duo] ready didn't take: " .. tostring(ok and (msg or res) or res))
+			end
+		else
+			readied = false
+		end
+	end
+	local lastNote
+	local function note(s) if lastNote ~= s then lastNote = s; log("[Duo] " .. s) end end
+
+	task.spawn(function()
+		task.wait(CONFIG.QueueDelay)
+		local A = getAero(30)
+		if not A then log("[Duo] couldn't reach the game's PartyService", true) end
+
+		if role == "host" then
+			local lastInvite, modeSet = -math.huge, false
+			while not dead() and game.PlaceId == CONFIG.QueuePlace do
+				local party = getParty()
+				if partyHas(party, CONFIG.Leaver) then
+					if not modeSet then
+						if me:GetAttribute("QueueMode") == CONFIG.QueueMode then
+							modeSet = true
+						elseif selectMode then
+							local ok, res, msg = pcall(selectMode.InvokeServer, selectMode, CONFIG.QueueMode)
+							modeSet = ok and res and true or false
+							log("[Duo] mode " .. CONFIG.QueueMode .. " " .. (modeSet and "selected" or ("didn't take: " .. tostring(ok and (msg or res) or res))))
+						end
+					end
+					note(CONFIG.Leaver .. " is in the party - readying")
+					if not readied or os.clock() - lastReady > CONFIG.ReadyKeep then setReady(true) end
+				else
+					if readied then setReady(false); log("[Duo] " .. CONFIG.Leaver .. " isn't in the party - unreadied") end
+					if A and party and party.Owner and nameOf(party.Owner) ~= CONFIG.Host and #(party.Players or {}) > 1 then
+						log("[Duo] in " .. nameOf(party.Owner) .. "'s party - leaving it to host")
+						A.Services.PartyService.leaveParty:Fire()
+					elseif Players:FindFirstChild(CONFIG.Leaver) then
+						if A and os.clock() - lastInvite > CONFIG.InviteEvery then
+							lastInvite = os.clock()
+							A.Services.PartyService.partyInvitation:Fire(CONFIG.Leaver)
+							lastNote = nil
+							note("invited " .. CONFIG.Leaver .. " to the party")
+						end
+					else
+						note("waiting for " .. CONFIG.Leaver .. " to join this server")
+					end
+				end
+				task.wait(2)
+			end
+		else -- leaver
+			local conn
+			if A then
+				conn = A.Services.PartyService.partyInvitation:Connect(function(code, from)
+					if dead() or nameOf(from) ~= CONFIG.Host then return end
+					log("[Duo] invite from " .. CONFIG.Host .. " - joining his party (" .. tostring(code) .. ")")
+					A.Services.PartyService.joinParty:Fire(code)
+				end)
+			end
+			local lastFollow = -math.huge
+			while not dead() and game.PlaceId == CONFIG.QueuePlace do
+				local party = getParty()
+				if not Players:FindFirstChild(CONFIG.Host) then
+					if readied then setReady(false) end
+					local h = readHost()
+					if h and tonumber(h.place) == CONFIG.QueuePlace and h.job and h.job ~= game.JobId then
+						if os.clock() - lastFollow > CONFIG.FollowRetry then
+							lastFollow = os.clock()
+							log("[Duo] " .. CONFIG.Host .. " is in another lobby server - joining it (" .. h.job .. ")")
+							pcall(TeleportService.TeleportToPlaceInstance, TeleportService, CONFIG.QueuePlace, h.job, me)
+						end
+					else
+						note("waiting: " .. CONFIG.Host .. " is " .. (h and "in a game" or "offline / no host file"))
+					end
+				elseif party and party.Owner and nameOf(party.Owner) == CONFIG.Host then
+					note("in " .. CONFIG.Host .. "'s party - readying")
+					if not readied or os.clock() - lastReady > CONFIG.ReadyKeep then setReady(true) end
+				else
+					if readied then setReady(false) end
+					note(CONFIG.Host .. " is here - waiting for his invite")
+				end
+				task.wait(2)
+			end
+			if conn then pcall(function() conn:Disconnect() end) end
+		end
+	end)
+	log("[Duo] " .. role .. " (" .. me.Name .. ") in the lobby")
+	return
+end
+
+-- ==============================================================================================
+-- GAME
+-- ==============================================================================================
+local function toLobby(why)
+	log("[Duo] " .. why .. " - back to the lobby")
+	task.spawn(function()
+		for attempt = 1, 5 do
+			if dead() then return end
+			local ok, err = pcall(TeleportService.Teleport, TeleportService, CONFIG.QueuePlace, me)
+			log("[Duo] teleport to the lobby " .. (ok and "sent" or ("failed: " .. tostring(err))) .. " (try " .. attempt .. ")")
+			task.wait(4)
+		end
+	end)
+end
+
+if role == "leaver" then
+	local leaving = false
+	local function leaveIn(delay, why)
+		if leaving then return end
+		leaving = true
+		log("[Duo] " .. why .. " - leaving in " .. delay .. "s")
+		task.delay(delay, function() if not dead() then toLobby("leaving the game") end end)
+	end
+	local cs = waitChild(services, "CourtService", 15)
+	local intro = cs and waitChild(cs, "IntroCamera", 5)
+	if intro then
+		intro.OnClientEvent:Connect(function(n) leaveIn(CONFIG.LeaveDelay, "intro started (camera " .. tostring(n) .. ")") end)
+	else
+		log("[Duo] no IntroCamera event here", true)
+	end
+	task.spawn(function()
+		-- loaded after the intro already went (my court started): count from now
+		task.wait(3)
+		local ch = workspace:FindFirstChild("Characters") and workspace.Characters:FindFirstChild(me.Name)
+		local n = ch and ch:GetAttribute("CourtNumber")
+		local courts = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Courts")
+		for _, d in ipairs(courts and courts:GetDescendants() or {}) do
+			if d.Name:match("^HalfCourt") and d:GetAttribute("CourtNumber") == n and d:GetAttribute("StartedGame") == true then
+				leaveIn(CONFIG.LeaveDelay, "game already started")
+				break
+			end
+		end
+		local t0 = os.clock()
+		while not leaving and not dead() do
+			if os.clock() - t0 > CONFIG.LeaveTimeout then leaveIn(0, "no intro after " .. CONFIG.LeaveTimeout .. "s") end
+			task.wait(2)
+		end
+	end)
+	log("[Duo] leaver in the game - waiting for the intro")
+else -- host
+	-- after the game: post the post-game breakdown to the Discord webhook. The server sends
+	-- InterfaceService.Summary(won, data); the game's own handler fills the Breakdown screen,
+	-- so read its labels a moment later and add the raw numbers. Leaving waits for it.
+	local reportSent = false
+	local CourtsCtl
+	pcall(function() CourtsCtl = require(me.PlayerScripts.Aero.Controllers.Courts) end)
+	local function courtSnapshot()
+		local cc = CourtsCtl and CourtsCtl.CurrentCourt
+		if type(cc) ~= "table" or not cc.Team then return nil end
+		local mine = cc.Players and cc.Players["Team" .. cc.Team]
+		local s = mine and mine.Players and mine.Players[me.Name]
+		if type(s) ~= "table" then return nil end
+		return { stats = table.clone(s), us = cc["Team" .. cc.Team .. "Score"], them = cc["Team" .. (cc.Team == 1 and 2 or 1) .. "Score"] }
+	end
+	local lastSnap
+	task.spawn(function()
+		while not dead() do
+			lastSnap = courtSnapshot() or lastSnap
+			task.wait(2)
+		end
+	end)
+	local function bar(frac)
+		local n = math.floor(math.clamp(frac or 0, 0, 1) * 10 + 0.5)
+		return string.rep("▰", n) .. string.rep("▱", 10 - n)
+	end
+	local function nums(s)
+		local t = {}
+		for n in (tostring(s):gsub(",", "")):gmatch("%d+%.?%d*") do t[#t + 1] = tonumber(n) end
+		return t
+	end
+	local function sendReport(won, data, snap)
+		local url = CONFIG.Webhook
+		local req = request or http_request or (syn and syn.request)
+		if not url or url == "" then reportSent = true return end
+		if not req then log("[Duo] webhook: this executor has no request()") reportSent = true return end
+		task.wait(1) -- (let the game's handler fill the breakdown first)
+		local canvas = me.PlayerGui:FindFirstChild("Breakdown")
+		canvas = canvas and canvas:FindFirstChild("Main")
+		canvas = canvas and canvas:FindFirstChild("Canvas")
+		local function txt(...)
+			local o = canvas
+			for _, n in ipairs({ ... }) do o = o and o:FindFirstChild(n) end
+			return o and o:IsA("TextLabel") and o.Text ~= "" and o.Text or nil
+		end
+		local function stat(name) return txt("Breakdown", "Content", name, "Value") end
+		data = type(data) == "table" and data or {}
+		local function meter(frac) return "`" .. bar(frac) .. "` " .. math.floor(math.clamp(frac or 0, 0, 1) * 100 + 0.5) .. "%" end
+		local function comma(v)
+			local s = tostring(math.floor(tonumber(v) or 0))
+			return (s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
+		end
+		local function signed(v) v = tonumber(v) or 0 return (v > 0 and "+" or "") .. v end
+
+		local S = snap and snap.stats or {}
+		local function n(k) return tonumber(S[k]) or 0 end
+		local have = snap and snap.stats
+		local function col(v) return have and n(v) or (stat(v) or "-") end
+		local pts = have and (n("TwosMade") * 2 + n("ThreesMade") * 3 + n("FreeThrowsMade")) or (stat("Points") or "-")
+		local reb = have and (n("OffensiveRebounds") + n("DefensiveRebounds")) or (stat("Rebounds") or "-")
+		local headline = string.format("**%s** PTS   **%s** REB   **%s** AST   **%s** STL   **%s** BLK   **%s** TO",
+			tostring(pts), tostring(reb), tostring(col("Assists")), tostring(col("Steals")), tostring(col("Blocks")), tostring(col("Turnovers")))
+		local splits
+		if have then
+			local fgm, fga = n("TwosMade") + n("ThreesMade"), n("TwosAttempted") + n("ThreesAttempted")
+			splits = string.format("-# FG %d/%d%s  ·  3PT %d/%d  ·  FT %d/%d  ·  %d OREB  ·  +/- %s  ·  Grade %s",
+				fgm, fga, fga > 0 and string.format(" (%d%%)", math.floor(fgm / fga * 100 + 0.5)) or "",
+				n("ThreesMade"), n("ThreesAttempted"), n("FreeThrowsMade"), n("FreeThrowsAttempted"),
+				n("OffensiveRebounds"), signed(n("PlusMinus")), stat("Grade") or "-")
+		else
+			splits = "-# FG " .. (stat("FG") or "-") .. "  ·  Grade " .. (stat("Grade") or "-")
+		end
+
+		local bXP = txt("Badges", "Content", "XP", "Value")
+		local gained = txt("Badges", "Content", "Gained", "Value") or "+0"
+		local points = txt("Badges", "Content", "Progress", "Value") or tostring(data.BadgePoints or "-")
+		local badges
+		if bXP == "MAXED" then
+			badges = string.format("**%s** gained\n**MAXED**\n-# %s badge points", gained, points)
+		else
+			local x = bXP and nums(bXP) or { tonumber(data.BadgeProgression) }
+			local cur, goal, earned = x[1], x[2], x[3] or tonumber(data.EarnedBadgeEXP)
+			badges = string.format("**%s** gained\n%s\n-# %s / %s XP%s · %s pts", gained,
+				meter(cur and goal and goal > 0 and cur / goal or 0), comma(cur), comma(goal),
+				earned and (" · +" .. comma(earned)) or "", points)
+		end
+		local pct = txt("Reputation", "Content", "Percentage", "Value")
+		local p = pct and nums(pct)[1]
+		local rep = string.format("**%s** → %s\n%s\n-# %s this level",
+			txt("Reputation", "Content", "CurrentRep", "Value") or tostring(data.Rep or "-"),
+			txt("Reputation", "Content", "NextRep", "Value") or "-", meter(p and p / 100 or 0), pct or "-")
+		local sp = txt("Season", "Progress", "Value")
+		local s = sp and nums(sp)
+		local season = string.format("Tier **%s**\n%s\n-# %s", txt("Season", "Content", "Value") or tostring(data.SeasonTier or "-"),
+			sp == "MAXED" and "**MAXED**" or meter(s and s[2] and s[2] > 0 and s[1] / s[2] or 0),
+			sp == "MAXED" and "max tier" or (s and s[2] and (comma(s[1]) .. " / " .. comma(s[2]) .. " XP") or "-"))
+		local c = nums(txt("Breakdown", "Currency", "Coins") or tostring(data.Coins or ""))
+		local coins = c[1] and string.format("**%s**\n-# +%s this game", comma(c[1]), comma(c[2] or 0)) or "-"
+		local bonus = string.format("Stat **%s**\nWin **%s**", stat("StatBonus") or "-", stat("WinBonus") or "-")
+		local mult = string.format("Badges **%s**\nRep **%s**",
+			txt("Badges", "Content", "Multiplier", "Value") or "-", txt("Reputation", "Content", "Multiplier", "Value") or "-")
+
+		local mode = tostring(workspace:GetAttribute("Gamemode") or "Game")
+		local score = snap and snap.us and snap.them and string.format("%s – %s", snap.us, snap.them)
+		local body = HttpService:JSONEncode({
+			username = "Court AI",
+			embeds = { {
+				author = { name = (me.DisplayName ~= me.Name and (me.DisplayName .. "  (@" .. me.Name .. ")") or me.Name) .. "  ·  " .. mode .. " 2v2" },
+				title = (won and "Victory" or "Defeat") .. (score and ("   " .. score) or ""),
+				description = headline .. "\n" .. splits,
+				color = won and 0x57F287 or 0xED4245,
+				thumbnail = { url = "https://www.roblox.com/headshot-thumbnail/image?userId=" .. me.UserId .. "&width=150&height=150&format=png" },
+				fields = {
+					{ name = "Badges", value = badges, inline = true },
+					{ name = "Reputation", value = rep, inline = true },
+					{ name = "Season pass", value = season, inline = true },
+					{ name = "Coins", value = coins, inline = true },
+					{ name = "XP bonus", value = bonus, inline = true },
+					{ name = "Multipliers", value = mult, inline = true },
+				},
+				footer = { text = "Court AI" },
+				timestamp = DateTime.now():ToIsoDate(),
+			} },
+		})
+		local ok, res = pcall(req, { Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+		local code = ok and type(res) == "table" and res.StatusCode
+		log("[Duo] webhook: game report " .. (ok and ("sent (" .. tostring(code) .. ")") or ("failed: " .. tostring(res))))
+		reportSent = true
+	end
+	task.spawn(function()
+		local is = waitChild(services, "InterfaceService", 10)
+		local summary = is and waitChild(is, "Summary", 10)
+		if not summary then log("[Duo] no Summary event here - no game report", true) return end
+		local lastReport = -math.huge
+		summary.OnClientEvent:Connect(function(won, data)
+			if dead() or os.clock() - lastReport < 60 then return end
+			lastReport = os.clock()
+			task.spawn(sendReport, won, data, courtSnapshot() or lastSnap)
+		end)
+	end)
+
+	local left = false
+	local function gameOver()
+		if left or not workspace:GetAttribute("GameOver") then return end
+		left = true
+		log("[Duo] game over - leaving once the game report is out")
+		task.spawn(function()
+			task.wait(CONFIG.GameOverDelay)
+			-- don't leave before the report has gone out (the summary can come a bit late)
+			local t0 = os.clock()
+			while CONFIG.Webhook ~= "" and not reportSent and os.clock() - t0 < CONFIG.WebhookWait do task.wait(0.25) end
+			if not reportSent and CONFIG.Webhook ~= "" then log("[Duo] no game report after " .. CONFIG.WebhookWait .. "s - leaving anyway") end
+			if not dead() then toLobby("game over") end
+		end)
+	end
+	workspace:GetAttributeChangedSignal("GameOver"):Connect(gameOver)
+	gameOver()
+	log("[Duo] host in the game - back to the lobby when it ends")
+end
