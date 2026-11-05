@@ -41,7 +41,7 @@ CONFIG.QueueMode = "2v2"
 CONFIG.ScriptFile = "blacktop2v2.lua"       -- reloaded from the workspace after every teleport
 CONFIG.HostFile = "blacktop2v2_host.json"   -- the host's server (place + JobId), for the leaver
 -- post the post-game breakdown here after every game ("" = off); leaving waits WebhookWait seconds
-CONFIG.Webhook = "https://discord.com/api/webhooks/1298088143249080370/0emiW--MIYcvwsxvtALFkaJtgaEKx21KcIDgDwRJOL8FI14ZimVWWMb1SBxfXssERPua"
+CONFIG.Webhook = "https://discord.com/api/webhooks/1567790710286061588/E1fCRp_xfNfyqBMTjeGG3p2VCzDCllq7fcrdcKtwxwQV4sd_NTfRcTr7YDIpGVupLzTN"
 CONFIG.WebhookWait = 10
 CONFIG.LogFile = "courtai2_log.txt"
 -- editable settings, with fallbacks (the header overrides these)
