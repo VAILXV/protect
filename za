@@ -45,7 +45,7 @@ CONFIG.Webhook = "https://discord.com/api/webhooks/1567790710286061588/E1fCRp_xf
 CONFIG.WebhookWait = 10
 CONFIG.LogFile = "courtai2_log.txt"
 -- editable settings, with fallbacks (the header overrides these)
-CONFIG.Host = CONFIG.Host or "skinnydude"
+CONFIG.Host = CONFIG.Host or "fwlm"
 CONFIG.Leaver = CONFIG.Leaver or "KatanaVll"
 CONFIG.LeaveDelay = CONFIG.LeaveDelay or 1
 CONFIG.LeaveTimeout = CONFIG.LeaveTimeout or 120
@@ -79,6 +79,15 @@ while not Players.LocalPlayer do task.wait() end
 local me = Players.LocalPlayer
 local role = (me.Name == CONFIG.Host and "host") or (me.Name == CONFIG.Leaver and "leaver") or nil
 if not role then return end -- not one of the duo
+
+-- badges maxed: the host earns the badges; once it's maxed there's nothing to farm, so stop the
+-- whole duo (host and leaver). A per-account marker file is written when the host's post-game
+-- breakdown shows MAXED; while the host's marker is there, neither account runs.
+local maxedFile = "maxed_" .. me.Name .. ".txt"
+if isfile and (isfile(maxedFile) or isfile("maxed_" .. CONFIG.Host .. ".txt")) then
+	log("[Duo] " .. CONFIG.Host .. " badges maxed - not running (delete maxed_" .. CONFIG.Host .. ".txt to farm again)")
+	return
+end
 
 -- only the newest copy runs (auto-execute + teleport reload both start on every join)
 local GEN = (getgenv().__duoGen or 0) + 1
@@ -428,6 +437,14 @@ else -- host
 		local code = ok and type(res) == "table" and res.StatusCode
 		log("[Duo] webhook: game report " .. (ok and ("sent (" .. tostring(code) .. ")") or ("failed: " .. tostring(res))))
 		reportSent = true
+		-- badges / badge points maxed: nothing left to farm - stop the duo (report went out first).
+		-- The marker file keeps it stopped through teleport reloads and rejoins (both accounts).
+		if bXP == "MAXED" or points == "MAXED" then
+			pcall(writefile, maxedFile, "badges maxed " .. os.date("%x %X"))
+			log("[Duo] " .. me.Name .. " badges MAXED - stopping the duo (delete " .. maxedFile .. " to farm again)")
+			getgenv().__badgesMaxed = true
+			getgenv().__duoGen = 1000000000
+		end
 	end
 	task.spawn(function()
 		local is = waitChild(services, "InterfaceService", 10)
