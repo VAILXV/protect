@@ -1,0 +1,2377 @@
+-- Fluent hub: Main / Player / Defense / Misc / Settings
+-- Re-running this closes the previous window first.
+
+-- remove the previously loaded Fluent window
+if getgenv().FluentUI then
+    pcall(function() getgenv().FluentUI:Destroy() end)
+else
+    local roots = {game:GetService("CoreGui")}
+    if gethui then table.insert(roots, gethui()) end
+    for _, root in ipairs(roots) do
+        for _, gui in ipairs(root:GetChildren()) do
+            if gui:IsA("ScreenGui") then
+                for _, d in ipairs(gui:GetDescendants()) do
+                    if d:IsA("TextLabel") and d.Text == "by dawid" then
+                        gui:Destroy()
+                        break
+                    end
+                end
+            end
+        end
+    end
+end
+task.wait(0.2)
+
+
+local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
+local SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua"))()
+local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua"))()
+getgenv().FluentUI = Fluent
+
+local Window = Fluent:CreateWindow({
+    Title = "302 " .. Fluent.Version,
+    SubTitle = "by a cool person",
+    TabWidth = 160,
+    Size = UDim2.fromOffset(580, 460),
+    -- the blur may be detectable; false disables it. Off when the menu starts hidden
+    -- (fluent_hub_hidden.lua), otherwise its glass panel stays on screen.
+    Acrylic = not START_HIDDEN,
+    Theme = "Dark",
+    MinimizeKey = Enum.KeyCode.LeftControl
+})
+
+-- Lucide icon names: https://lucide.dev/icons/
+local Tabs = {
+    Main = Window:AddTab({ Title = "Main", Icon = "home" }),
+    Player = Window:AddTab({ Title = "Player", Icon = "user" }),
+    Defense = Window:AddTab({ Title = "Defense", Icon = "shield" }),
+    Misc = Window:AddTab({ Title = "Misc", Icon = "box" }),
+    Cosmetic = Window:AddTab({ Title = "Cosmetic", Icon = "shirt" }),
+    Settings = Window:AddTab({ Title = "Settings", Icon = "settings" })
+}
+
+local Options = Fluent.Options
+
+do
+    -- Main: Auto Release (built into the hub; the toggle below turns it on/off)
+    local function startAutoRelease()
+        local print = function() end -- no console output from the hub
+        local CONFIG = {
+        	Binds = {
+        		Shoot = { Enum.KeyCode.E, Enum.KeyCode.ButtonX },
+        		Dunk = { Enum.KeyCode.Space, Enum.KeyCode.ButtonY },
+        	},
+        	TickRate = 60,   -- server frames per second (the meter steps once per frame)
+        	MinSamples = 6,  -- rising samples needed before predicting (enough for a stable speed fit)
+        	-- seconds; + releases later, - earlier. Starting values (measured), then auto-tuned and
+        	-- saved per action.
+        	Lead = { Shoot = 0.015, Dunk = 0.008 },
+        	AutoTune = true, -- adjust Lead after each release from where the meter froze
+        	TuneRate = 0.25, -- how much of each release's error to correct
+        	MaxLead = 0.04,  -- clamp for the auto-tuned lead (seconds)
+        	-- no-meter shots (perfect-release off / rating-based): the game shows a meter of type "None".
+        	-- There's nothing to time, so just let go this long after it appears to put the shot up.
+        	NoMeterDelay = 0.12,
+        	Debug = true,
+        	-- meterOffset.Y at the very top for each meter type (measured). Unknown types are
+        	-- learned: hold one all the way through and it records the top.
+        	Peaks = {
+        		Vertical = -1.4907,
+        		Arrow = -0.9704,
+        		Funnel2 = -0.9996,
+        	},
+        }
+
+
+        local Players = game:GetService("Players")
+        local UIS = game:GetService("UserInputService")
+        local Run = game:GetService("RunService")
+        local Stats = game:GetService("Stats")
+        local Services = game:GetService("ReplicatedStorage"):WaitForChild("Aero"):WaitForChild("AeroRemoteServices")
+        local InputService = Services:WaitForChild("InputService", 10)
+        if not InputService then return end -- not a court place (queue lobby / menu): no meter here
+        local MeterEvent = Services.GameplayService.Meter
+        local lp = Players.LocalPlayer
+
+        -- stop any previous copy
+        if getgenv().__autoReleaseAero then getgenv().__autoReleaseAero() end
+        local conns = {}
+        getgenv().__autoReleaseAero = function()
+        	for _, c in ipairs(conns) do c:Disconnect() end
+        	table.clear(conns)
+        	getgenv().__arOnFire = nil
+        	getgenv().__arOnFire2 = nil
+        end
+        local function on(signal, fn) table.insert(conns, signal:Connect(fn)) end
+
+        getgenv().__meterPeaks = getgenv().__meterPeaks or {}
+        local peaks = getgenv().__meterPeaks
+        for k, v in pairs(CONFIG.Peaks) do peaks[k] = v end
+        -- Tuned lead per action (shots and dunks fill at different speeds), saved to the executor's
+        -- workspace folder so it survives rejoins.
+        local LEAD_FILE = "autorelease_lead.json"
+        local HttpService = game:GetService("HttpService")
+        local leads = getgenv().__meterLeads
+        if not leads then
+        	leads = {}
+        	pcall(function()
+        		for k, v in pairs(HttpService:JSONDecode(readfile(LEAD_FILE))) do
+        			if type(v) == "number" then leads[k] = v end
+        		end
+        	end)
+        	getgenv().__meterLeads = leads
+        end
+        for k, v in pairs(CONFIG.Lead) do
+        	if leads[k] == nil then leads[k] = v end
+        end
+        local function saveLeads()
+        	pcall(writefile, LEAD_FILE, HttpService:JSONEncode(leads))
+        end
+        -- learned meter-type peaks, saved to the workspace so every type the game serves (Vertical,
+        -- Arrow, Rocket, Funnel, Pill, Roblox, Tube, Bat, Funnel2, Hoop, Diamond, ...) is learned once
+        -- and then remembered across rejoins - no re-learning each session. (No-meter "None" shots
+        -- don't use a peak; they release on NoMeterDelay.)
+        local PEAKS_FILE = "autorelease_peaks.json"
+        pcall(function()
+        	for k, v in pairs(HttpService:JSONDecode(readfile(PEAKS_FILE))) do
+        		if type(v) == "number" then peaks[k] = v end
+        	end
+        end)
+        local function savePeaks()
+        	pcall(writefile, PEAKS_FILE, HttpService:JSONEncode(peaks))
+        end
+
+        -- How each action is released. Both send Shoot {Shoot=false} (dunk measured in-game); any
+        -- other action added to Binds is learned the first time you let go of it yourself.
+        getgenv().__arReleases = getgenv().__arReleases or {}
+        local releases = getgenv().__arReleases
+        releases.Shoot = { remote = InputService.Shoot, args = { { Shoot = false } } }
+        releases.Dunk = releases.Shoot
+
+        local keyAction = {}
+        for action, keys in pairs(CONFIG.Binds) do
+        	for _, k in ipairs(keys) do keyAction[k] = action end
+        end
+
+        local held = {}       -- action -> true while one of its binds is down
+        local action          -- action that started the current meter
+        local metering, released = false, false
+        local meterType
+        local samples = {}    -- rising { t = arrival server time, y = meterOffset.Y }
+        local dir             -- -1 or 1: which way Y moves while filling
+        local learning        -- true when this type's peak is unknown and we are recording it
+        local after           -- after release: { y, prev, fell, bounced }
+        local learnUntil, learnAction -- window to capture the game's own release message
+        local recent = {}     -- last few remotes the game fired: { t, remote, args }
+        local meterShownAt = 0
+
+        local function now() return workspace:GetServerTimeNow() end
+
+        -- on/off state (set by the hub's Auto Release toggle); kept in getgenv so a reload keeps it
+        if getgenv().__arEnabled == nil then getgenv().__arEnabled = true end
+        local function arOn() return getgenv().__arEnabled ~= false end
+
+        -- an action counts as held when its bind is down or the court AI is holding it
+        local function isHeld(a) return held[a] or getgenv().__arBotHold == a end
+
+        -- smoothed one-way latency in seconds
+        local owAvg
+        local function oneWay()
+        	local ok, ms = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        	local ow = (ok and ms or lp:GetNetworkPing() * 1000) / 2000
+        	owAvg = owAvg and (owAvg * 0.9 + ow * 0.1) or ow
+        	return owAvg
+        end
+
+        local function getChar()
+        	return workspace:FindFirstChild("Characters") and workspace.Characters:FindFirstChild(lp.Name)
+        end
+
+        -- Fill speed (units/second) from a least-squares line through the samples. Busy servers
+        -- skip and merge frames, so counting steps * TickRate is unreliable; real time is not.
+        local function fitRate()
+        	local n = #samples
+        	if n < 2 then return nil end
+        	local mt, my = 0, 0
+        	for _, s in ipairs(samples) do mt += s.t; my += s.y end
+        	mt, my = mt / n, my / n
+        	local num, den = 0, 0
+        	for _, s in ipairs(samples) do
+        		num += (s.t - mt) * (s.y - my)
+        		den += (s.t - mt) ^ 2
+        	end
+        	if den <= 0 then return nil end
+        	return math.abs(num / den)
+        end
+
+        -- per-frame step size (median of consecutive differences, skips merged/dropped frames)
+        local function step()
+        	local d = {}
+        	for i = 2, #samples do d[#d + 1] = math.abs(samples[i].y - samples[i - 1].y) end
+        	if #d == 0 then return nil end
+        	table.sort(d)
+        	return d[math.ceil(#d / 2)]
+        end
+
+        -- Once the meter turns around, solve for the top from the bounce:
+        -- a clean rising sample u, k frames later, lands at d after reflecting at P: d = 2P - (u + k*s)
+        local function learnPeak(downY)
+        	local s = step()
+        	if not s or #samples < 2 then return end
+        	local last, prev = samples[#samples], samples[#samples - 1]
+        	local u, k = last.y, 1
+        	if math.abs(last.y - prev.y) < s * 0.8 then u, k = prev.y, 2 end -- last rise was already reflected
+        	local x = (dir * downY + dir * u + k * s) / 2
+        	peaks[meterType] = dir * x
+        	print(string.format("[AutoRelease] learned %s top = %.4f (step %.4f)", meterType, dir * x, s))
+        	savePeaks()
+        end
+
+        local function onOffset()
+        	local char = getChar()
+        	local v = char and char:GetAttribute("meterOffset")
+        	if typeof(v) ~= "Vector2" then return end
+        	local y = v.Y
+
+        	if after then -- track where the meter freezes after our release
+        		local d = dir * (y - after.y)
+        		if d == 0 then return end -- repeated value from a merged update
+        		if d < 0 then
+        			after.fell = true
+        		elseif d > 0 and d < after.step * 0.8 then
+        			after.bounced = true -- a short step: this frame crossed the top and reflected
+        		end
+        		after.y = y
+        		return
+        	end
+        	if not metering then return end
+
+        	local last = samples[#samples]
+        	if last then
+        		if y == last.y then return end -- repeated value from a merged update
+        		if not dir then dir = y < last.y and -1 or 1 end
+        		if dir * (y - last.y) < 0 then -- turned around
+        			if learning then learnPeak(y); learning = false end
+        			metering = false
+        			return
+        		end
+        	end
+        	table.insert(samples, { t = now(), y = y })
+        end
+
+        -- Where the meter froze tells us how early/late the release landed. The meter moves in
+        -- whole frames, so the best possible landing is within one frame of the top.
+        local function report(rate)
+        	local P = peaks[meterType]
+        	local dist = math.abs(P - after.y)
+        	local late = after.fell or after.bounced
+        	local err = (late and 1 or -1) * dist / rate
+        	local lead = leads[action] or 0
+        	if CONFIG.AutoTune then
+        		lead = math.clamp(lead - err * CONFIG.TuneRate, -CONFIG.MaxLead, CONFIG.MaxLead)
+        		leads[action] = lead
+        		saveLeads()
+        	end
+        	if CONFIG.Debug then
+        		print(string.format("[AutoRelease] %s/%s froze at %.4f (top %.4f): %s by %.1fms, rate %.2f/s, lead now %.1fms",
+        			action or "?", meterType, after.y, P, late and "LATE" or "EARLY", math.abs(err) * 1000, rate, lead * 1000))
+        	end
+        end
+
+        local function release(rate, s)
+        	local r = releases[action]
+        	if not r then return end
+        	released = true
+        	r.remote:FireServer(table.unpack(r.args, 1, r.args.n or #r.args))
+        	getgenv().__arLastRelease = os.clock()
+        	after = { y = samples[#samples].y, step = s, fell = false, bounced = false }
+        	task.delay(0.5, function()
+        		if after then report(rate); after = nil end
+        	end)
+        end
+
+        on(Run.Heartbeat, function()
+        	if not arOn() then return end
+        	if not (action and isHeld(action) and metering) or released or learning or #samples < CONFIG.MinSamples then return end
+        	if not releases[action] then return end
+        	local P, s, rate = peaks[meterType], step(), fitRate()
+        	if not (P and s and s > 0 and rate and rate > 0 and dir) then return end
+        	local ow = oneWay()
+        	-- each sample was set on the server about oneWay before it arrived; the smallest
+        	-- prediction has the least jitter
+        	local peakT = math.huge
+        	for _, smp in ipairs(samples) do
+        		peakT = math.min(peakT, smp.t - ow + dir * (P - smp.y) / rate)
+        	end
+        	if now() >= peakT - ow + (leads[action] or 0) then
+        		release(rate, s)
+        	end
+        end)
+
+        local function hookChar(char)
+        	on(char:GetAttributeChangedSignal("meterOffset"), onOffset)
+        end
+        if getChar() then hookChar(getChar()) end
+        on(workspace:WaitForChild("Characters").ChildAdded, function(c)
+        	if c.Name == lp.Name then hookChar(c) end
+        end)
+
+        on(MeterEvent.OnClientEvent, function(show, char, mType)
+        	if char ~= getChar() then return end
+        	if show and mType == "None" then
+        		-- no-meter shot: nothing to time, so just let go to put it up (after a short beat so it
+        		-- registers). Covers any shot/dunk the game serves without a timing meter.
+        		metering, released = false, false
+        		local a = isHeld("Dunk") and "Dunk" or "Shoot"
+        		action = a
+        		meterShownAt = os.clock()
+        		local r = releases[a]
+        		if r then
+        			local mine = char
+        			task.delay(CONFIG.NoMeterDelay or 0.12, function()
+        				if not arOn() or released or not isHeld(a) or getChar() ~= mine then return end
+        				released = true
+        				r.remote:FireServer(table.unpack(r.args, 1, r.args.n or #r.args))
+        				getgenv().__arLastRelease = os.clock()
+        				if CONFIG.Debug then print("[AutoRelease] no-meter " .. a .. " - released") end
+        			end)
+        		elseif CONFIG.Debug then
+        			print("[AutoRelease] no-meter " .. a .. " - no release learned yet, let go once yourself")
+        		end
+        	elseif show then
+        		metering, released, samples, dir, meterType, after = true, false, {}, nil, mType, nil
+        		meterShownAt = os.clock()
+        		action = isHeld("Dunk") and "Dunk" or "Shoot"
+        		learning = peaks[mType] == nil
+        		if learning then print("[AutoRelease] new meter type " .. mType .. " - hold this one to the top so it can learn") end
+        		if not releases[action] then print("[AutoRelease] release this " .. action .. " yourself once so it can learn the release") end
+        	else
+        		metering = false
+        	end
+        end)
+
+        on(UIS.InputBegan, function(i, gpe)
+        	local a = keyAction[i.KeyCode]
+        	if not a then return end
+        	if gpe and i.UserInputType == Enum.UserInputType.Keyboard then return end
+        	held[a] = true
+        end)
+
+        -- Learn a release: the remote the game fires when you let go of the key yourself. The game's
+        -- own key-up handler may run before ours, so also look back at what it fired just before.
+        local NOISE = { Replication = true, MoveDirection = true, Sprint = true, HoldG = true }
+        local function describe(args)
+        	local p = {}
+        	for i = 1, args.n or #args do
+        		local v = args[i]
+        		if type(v) == "table" then
+        			local kv = {}
+        			for k, x in pairs(v) do kv[#kv + 1] = tostring(k) .. "=" .. tostring(x) end
+        			p[#p + 1] = "{" .. table.concat(kv, ", ") .. "}"
+        		else
+        			p[#p + 1] = tostring(v)
+        		end
+        	end
+        	return table.concat(p, ", ")
+        end
+        local function learnRelease(remote, args)
+        	releases[learnAction] = { remote = remote, args = args }
+        	print(string.format("[AutoRelease] learned %s release: %s:FireServer(%s)", learnAction, remote:GetFullName(), describe(args)))
+        	learnUntil = nil
+        end
+
+        on(UIS.InputEnded, function(i)
+        	local a = keyAction[i.KeyCode]
+        	if not a then return end
+        	held[a] = false
+        	if releases[a] or action ~= a or os.clock() - meterShownAt > 3 then return end
+        	local upAt = os.clock()
+        	learnAction, learnUntil = a, upAt + 0.15
+        	task.defer(function() -- after any deferred records from the same frame land
+        		if not learnUntil then return end
+        		for _, r in ipairs(recent) do
+        			if r.t >= upAt - 0.05 then learnRelease(r.remote, r.args); return end
+        		end
+        	end)
+        end)
+
+        -- Called from inside the __namecall hook. It must not make any method calls (a:B()):
+        -- those overwrite the namecall method and the game's FireServer would turn into that call,
+        -- silently dropping every action. Property reads only; the real work is deferred.
+        getgenv().__arOnFire2 = function(remote, ...)
+        	local parent = remote.Parent
+        	if NOISE[remote.Name] or not parent or parent.Parent ~= Services then return end
+        	local args = table.pack(...)
+        	local t = os.clock()
+        	task.defer(function()
+        		table.insert(recent, { t = t, remote = remote, args = args })
+        		if #recent > 10 then table.remove(recent, 1) end
+        		if learnUntil and t <= learnUntil then learnRelease(remote, args) end
+        	end)
+        end
+        if not getgenv().__arHooked2 then
+        	getgenv().__arHooked2 = true
+        	local old
+        	old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        		local method = getnamecallmethod()
+        		if method == "FireServer" and getgenv().__arOnFire2 and not checkcaller() then
+        			pcall(getgenv().__arOnFire2, self, ...)
+        			setnamecallmethod(method) -- restore in case anything above changed it
+        		end
+        		return old(self, ...)
+        	end))
+        end
+
+        print(string.format("[AutoRelease] loaded (%s) - shoot: E/ButtonX, dunk: Space/ButtonY (lead shoot %.1fms, dunk %.1fms)",
+        	arOn() and "ON" or "OFF", (leads.Shoot or 0) * 1000, (leads.Dunk or 0) * 1000))
+    end
+    local function loadAutoRelease()
+        if getgenv().__autoReleaseAero then return end -- already running
+        -- (it waits for the court's InputService; does nothing in the lobby / menu)
+        task.spawn(function()
+            local ok, err = pcall(startAutoRelease)
+            if not ok then
+                Fluent:Notify({ Title = "Auto Time", Content = "error: " .. tostring(err), Duration = 8 })
+            end
+        end)
+    end
+
+    local AutoRelease = Tabs.Main:AddToggle("AutoRelease", {
+        Title = "Auto Time",
+        Description = "Fills the meter and releases at the perfect time",
+        Default = getgenv().__autoReleaseAero ~= nil and getgenv().__arEnabled ~= false,
+    })
+    AutoRelease:OnChanged(function()
+        local on = Options.AutoRelease.Value
+        getgenv().__arEnabled = on
+        if on then loadAutoRelease() end
+    end)
+
+    -- Main: Quick Shoot (with the ball, Y / Space shoots for you; Auto Time releases it)
+    do
+        local env = getgenv()
+        local CAS = game:GetService("ContextActionService")
+        local VIM = game:GetService("VirtualInputManager")
+        local lp = game:GetService("Players").LocalPlayer
+        local ACTION = "HubQuickShoot"
+        -- trigger -> shoot button on the same device
+        -- (Xbox Y / PlayStation Triangle -> Xbox X / PlayStation Square; keyboard Space -> E)
+        local SHOOT_FOR = {
+            [Enum.KeyCode.ButtonY] = Enum.KeyCode.ButtonX,
+            [Enum.KeyCode.Space] = Enum.KeyCode.E,
+        }
+        local heldKey -- the shoot button we are holding
+
+        if env.__quickShootStop then pcall(env.__quickShootStop) end
+
+        local holding = false -- we are holding the shoot key down
+        local sunk = {}       -- key -> its press was turned into a shot
+
+        local function hasBall()
+            local chars = workspace:FindFirstChild("Characters")
+            local me = chars and chars:FindFirstChild(lp.Name)
+            if not me then return false end
+            local a = me:FindFirstChild("Attributes")
+            local bv = a and a:FindFirstChild("Basketball")
+            return (bv and bv.Value ~= nil) or me:GetAttribute("Basketball") == true
+        end
+
+        local function autoTimeOn()
+            return env.__autoReleaseAero ~= nil and env.__arEnabled ~= false
+        end
+
+        local function shootKey(down, key)
+            pcall(function() VIM:SendKeyEvent(down, key, false, game) end)
+        end
+
+        local function letGo()
+            if holding then
+                holding = false
+                if heldKey then shootKey(false, heldKey) end
+                heldKey = nil
+            end
+        end
+
+        local function onAction(_, state, input)
+            if state == Enum.UserInputState.Begin then
+                if not hasBall() or holding then return Enum.ContextActionResult.Pass end
+                sunk[input.KeyCode] = true
+                holding = true
+                local startRelease = env.__arLastRelease
+                heldKey = SHOOT_FOR[input.KeyCode] or Enum.KeyCode.E
+                shootKey(true, heldKey)
+                -- with Auto Time on, keep holding until it releases (3s safety limit)
+                task.spawn(function()
+                    local t0 = os.clock()
+                    while holding and os.clock() - t0 < 3 do
+                        if autoTimeOn() and env.__arLastRelease ~= startRelease then break end
+                        task.wait()
+                    end
+                    letGo()
+                end)
+                return Enum.ContextActionResult.Sink
+            elseif state == Enum.UserInputState.End then
+                if sunk[input.KeyCode] then
+                    sunk[input.KeyCode] = nil
+                    -- Auto Time off: letting go of Y / Space releases the shot
+                    if not autoTimeOn() then letGo() end
+                    return Enum.ContextActionResult.Sink
+                end
+            end
+            return Enum.ContextActionResult.Pass
+        end
+
+        local function startQuickShoot()
+            CAS:BindActionAtPriority(ACTION, onAction, false, 100001, Enum.KeyCode.ButtonY, Enum.KeyCode.Space)
+        end
+
+        local function stopQuickShoot()
+            pcall(function() CAS:UnbindAction(ACTION) end)
+            letGo()
+            table.clear(sunk)
+        end
+
+        env.__quickShootStop = stopQuickShoot
+
+        local QuickShoot = Tabs.Main:AddToggle("QuickShoot", {
+            Title = "Jump Shoot",
+            Description = "With the ball, Space / Y (Triangle) shoots instead of E / X (Square)",
+            Default = false
+        })
+
+        QuickShoot:OnChanged(function(value)
+            if value then startQuickShoot() else stopQuickShoot() end
+        end)
+    end
+
+    -- PLAYER: MOVEMENT BOOST
+    local env = getgenv()
+
+    -- Remove previous movement hooks
+    if env.MovementBoostRestore then
+        pcall(env.MovementBoostRestore)
+    end
+
+    if env.RestoreLateralDefense then
+        pcall(env.RestoreLateralDefense)
+    end
+
+    env.SpeedSettings = {
+        Speed = 1,
+        SpeedWithBall = 1.25,
+        Acceleration = 1.3,
+        LateralDefense = 1.4,
+        Enabled = true,
+        Mode = "Legit"
+    }
+
+    local Settings = env.SpeedSettings
+    local MAX_VALUES = {
+        Legit = 2.5,
+        Blatant = 8
+    }
+
+    -- UI SECTION
+    local MovementToggle = Tabs.Player:AddToggle("MovementBoostEnabled", {
+        Title = "Movement Boost",
+        Description = "Enable or disable movement boosts",
+        Default = true
+    })
+
+    MovementToggle:OnChanged(function(value)
+        Settings.Enabled = value
+        print("[Movement] Boost:", value and "ON" or "OFF")
+    end)
+
+    local SpeedSliders = {}
+
+    local function GetMax()
+        return MAX_VALUES[Settings.Mode] or 2.5
+    end
+
+    local function ClampSettings()
+        local max = GetMax()
+
+        Settings.Speed = math.clamp(Settings.Speed, 1, max)
+        Settings.SpeedWithBall = math.clamp(Settings.SpeedWithBall, 1, max)
+        Settings.Acceleration = math.clamp(Settings.Acceleration, 1, max)
+        Settings.LateralDefense = math.clamp(Settings.LateralDefense, 1, max)
+    end
+
+    local MovementMode = Tabs.Player:AddDropdown("MovementMode", {
+        Title = "Movement Mode",
+        Description = "Legit: 2.5x max | Blatant: 8x max",
+        Values = {"Legit", "Blatant"},
+        Multi = false,
+        Default = "Legit"
+    })
+
+    local SliderConfigs = {
+        { Id = "MovementSpeed", Title = "Speed", Setting = "Speed" },
+        { Id = "MovementBallSpeed", Title = "Speed With Ball", Setting = "SpeedWithBall" },
+        { Id = "MovementAcceleration", Title = "Acceleration", Setting = "Acceleration" },
+        { Id = "MovementLateral", Title = "Lateral Defense", Setting = "LateralDefense" }
+    }
+
+    for _, config in ipairs(SliderConfigs) do
+        local settingName = config.Setting
+
+        SpeedSliders[settingName] = Tabs.Player:AddSlider(config.Id, {
+            Title = config.Title,
+            Description = "Multiplier: 1x to 2.5x",
+            Default = Settings[settingName],
+            Min = 1,
+            Max = 2.5,
+            Rounding = 2,
+
+            Callback = function(value)
+                Settings[settingName] = math.clamp(value, 1, GetMax())
+            end
+        })
+    end
+
+    MovementMode:OnChanged(function(value)
+        Settings.Mode = value
+        ClampSettings()
+
+        local max = GetMax()
+
+        for _, config in ipairs(SliderConfigs) do
+            local slider = SpeedSliders[config.Setting]
+
+            if slider then
+                -- Fluent sliders have no SetMax; set the field directly
+                if type(slider.SetMax) == "function" then
+                    slider:SetMax(max)
+                else
+                    slider.Max = max
+                end
+                slider:SetValue(Settings[config.Setting])
+            end
+        end
+
+        print("[Movement] Mode:", value, "Max:", max)
+    end)
+
+    -- FIND LIVE MOVEMENT
+    local function FindMovement()
+        if type(getgc) ~= "function" then
+            return nil
+        end
+
+        for _, obj in ipairs(getgc(true)) do
+            if type(obj) == "table" then
+                local ok, valid = pcall(function()
+                    return rawget(obj, "WalkSpring")
+                        and rawget(obj, "MovementVelocity")
+                        and rawget(obj, "State")
+                        and rawget(obj, "Types")
+                end)
+
+                if ok and valid then
+                    return obj
+                end
+            end
+        end
+
+        return nil
+    end
+
+    local movement = FindMovement()
+
+    if not movement then
+        warn("[Movement] LiveMovement not found!")
+    else
+        env.LiveMovement = movement
+
+        local spring = movement.WalkSpring
+        local guard = movement.Types and movement.Types.Guard
+
+        if not spring or not guard then
+            warn("[Movement] WalkSpring or Guard missing!")
+        else
+            local originalGetAcceleration = movement.GetAcceleration
+            local originalSetGoal = spring.SetGoal
+            local originalGetLateral = guard.GetLateral
+
+            if type(originalGetAcceleration) ~= "function"
+                or type(originalSetGoal) ~= "function"
+                or type(originalGetLateral) ~= "function" then
+
+                warn("[Movement] Movement functions missing!")
+            else
+                -- ACCELERATION
+                movement.GetAcceleration = function(self, ...)
+                    local acceleration = originalGetAcceleration(self, ...)
+
+                    if Settings.Enabled and type(acceleration) == "number" then
+                        return acceleration * math.clamp(Settings.Acceleration, 1, GetMax())
+                    end
+
+                    return acceleration
+                end
+
+                -- SPEED / SPEED WITH BALL
+                spring.SetGoal = function(self, goal, ...)
+                    if Settings.Enabled and type(goal) == "number" and goal > 0 then
+                        local holdingBall = movement.State:GetAttribute("Basketball") == true
+
+                        local multiplier = holdingBall
+                            and Settings.SpeedWithBall
+                            or Settings.Speed
+
+                        multiplier = math.clamp(tonumber(multiplier) or 1, 1, GetMax())
+
+                        goal = math.min(goal * multiplier, 27)
+                    end
+
+                    return originalSetGoal(self, goal, ...)
+                end
+
+                -- LATERAL DEFENSE
+                guard.GetLateral = function(self, ...)
+                    local lateral = originalGetLateral(self, ...)
+
+                    if Settings.Enabled and type(lateral) == "number" then
+                        local multiplier = math.clamp(Settings.LateralDefense, 1, GetMax())
+                        return math.clamp(lateral * multiplier, 1, 99)
+                    end
+
+                    return lateral
+                end
+
+                -- RESTORE ORIGINAL FUNCTIONS
+                env.MovementBoostRestore = function()
+                    Settings.Enabled = false
+
+                    movement.GetAcceleration = originalGetAcceleration
+                    spring.SetGoal = originalSetGoal
+                    guard.GetLateral = originalGetLateral
+
+                    if env.MovementKeyConnection then
+                        env.MovementKeyConnection:Disconnect()
+                        env.MovementKeyConnection = nil
+                    end
+
+                    env.MovementBoostRestore = nil
+                    env.RestoreLateralDefense = nil
+
+                    print("[Movement] Original movement restored")
+                end
+
+                -- clear a leftover Minus-key binding from an older version
+                if env.MovementKeyConnection then
+                    env.MovementKeyConnection:Disconnect()
+                    env.MovementKeyConnection = nil
+                end
+
+                print("[Movement] Loaded successfully")
+                print("[Movement] Mode:", Settings.Mode)
+                print("[Movement] Max multiplier:", GetMax())
+            end
+        end
+    end
+
+    -- PLAYER: SCREEN HITBOX
+    do
+        local player = game:GetService("Players").LocalPlayer
+
+        if env.RestoreScreenHitbox then
+            pcall(env.RestoreScreenHitbox)
+        end
+
+        -- also undo the standalone other-player screen script if it was run
+        if env.RestoreOtherScreens then
+            pcall(env.RestoreOtherScreens)
+        end
+
+        env.ScreenSettings = {
+            Size = 1,
+            Enabled = true
+        }
+
+        env.OtherScreenSettings = {
+            Size = 0,
+            Enabled = true
+        }
+
+        local ScreenSettings = env.ScreenSettings
+        local OtherScreenSettings = env.OtherScreenSettings
+
+        local ScreenSection = Tabs.Player:AddSection("Hitbox")
+
+        local ScreenToggle = ScreenSection:AddToggle("ScreenHitboxEnabled", {
+            Title = "Screen Hitbox",
+            Description = "Bigger hitbox while screening",
+            Default = true
+        })
+
+        ScreenToggle:OnChanged(function(value)
+            ScreenSettings.Enabled = value
+        end)
+
+        ScreenSection:AddSlider("ScreenHitboxSize", {
+            Title = "Screen Hitbox Size",
+            Description = "Multiplier: 1x to 3x",
+            Default = ScreenSettings.Size,
+            Min = 1,
+            Max = 3,
+            Rounding = 2,
+            Callback = function(value)
+                ScreenSettings.Size = math.clamp(value, 1, 3)
+            end
+        })
+
+        local OtherScreenToggle = ScreenSection:AddToggle("OtherScreenHitboxEnabled", {
+            Title = "Other Players Screen Hitbox",
+            Description = "Override other players' hitbox while they screen",
+            Default = true
+        })
+
+        OtherScreenToggle:OnChanged(function(value)
+            OtherScreenSettings.Enabled = value
+        end)
+
+        ScreenSection:AddSlider("OtherScreenHitboxSize", {
+            Title = "Other Players Screen Size",
+            Description = "0 = no hitbox, up to 3",
+            Default = OtherScreenSettings.Size,
+            Min = 0,
+            Max = 3,
+            Rounding = 2,
+            Callback = function(value)
+                OtherScreenSettings.Size = math.clamp(value, 0, 3)
+            end
+        })
+
+        local okReq, Collision = pcall(function()
+            return require(player.PlayerScripts.Aero.Modules.Components.Character.Collision)
+        end)
+
+        if not okReq or type(Collision) ~= "table" or type(Collision.GetSize) ~= "function" then
+            warn("[Screen] Collision module not found!")
+        else
+            local originalGetSize = Collision.GetSize
+
+            Collision.GetSize = function(self, size, otherPlayer, ...)
+                -- other player is screening: use the Other Players size
+                if OtherScreenSettings.Enabled and type(otherPlayer) == "table" then
+                    local attrs = rawget(otherPlayer, "attributes") or otherPlayer.attributes
+                    if type(attrs) == "table" and attrs.Screening then
+                        return math.clamp(tonumber(OtherScreenSettings.Size) or 0, 0, 3)
+                    end
+                end
+
+                local result = originalGetSize(self, size, otherPlayer, ...)
+
+                if not ScreenSettings.Enabled then
+                    return result
+                end
+
+                if self.State:GetAttribute("Screening") == true then
+                    -- Replace the original 0.8 multiplier
+                    return size * math.clamp(tonumber(ScreenSettings.Size) or 1, 1, 3)
+                end
+
+                return result
+            end
+
+            env.RestoreScreenHitbox = function()
+                ScreenSettings.Enabled = false
+                OtherScreenSettings.Enabled = false
+                Collision.GetSize = originalGetSize
+                env.RestoreScreenHitbox = nil
+                print("[Screen] Hitbox restored")
+            end
+
+            print("[Screen] Hitbox loaded, size:", ScreenSettings.Size)
+        end
+
+        -- NO COLLISION (sets CanCollide on your character; re-applied after respawn)
+        if env.RestoreNoCollision then
+            pcall(env.RestoreNoCollision)
+        end
+
+        local noCollide = false
+
+        local function getMyChar()
+            local chars = workspace:FindFirstChild("Characters")
+            return chars and chars:FindFirstChild(player.Name)
+        end
+
+        local function applyCollision()
+            local char = getMyChar()
+            if char then
+                char:SetAttribute("CanCollide", not noCollide)
+            end
+        end
+
+        local NoCollisionToggle = ScreenSection:AddToggle("NoCollision", {
+            Title = "No Collision",
+            Description = "Walk through other players",
+            Default = false
+        })
+
+        NoCollisionToggle:OnChanged(function(value)
+            noCollide = value
+            applyCollision()
+        end)
+
+        local charConn
+        local chars = workspace:FindFirstChild("Characters")
+        if chars then
+            charConn = chars.ChildAdded:Connect(function(c)
+                if c.Name == player.Name and noCollide then
+                    task.wait()
+                    c:SetAttribute("CanCollide", false)
+                end
+            end)
+        end
+
+        env.RestoreNoCollision = function()
+            if charConn then charConn:Disconnect() end
+            if noCollide then
+                noCollide = false
+                applyCollision()
+            end
+            env.RestoreNoCollision = nil
+        end
+
+        -- ANTI BUMP
+        -- The game's Collision:Update pushes you out of players you overlap. When you run into
+        -- someone (easiest with the ball) it pushes you straight back against your movement, so
+        -- you stop dead. Anti Bump makes GetVelocityDot never pick that, so you slide off and
+        -- keep moving instead. Only affects you.
+        if env.RestoreAntiBump then
+            pcall(env.RestoreAntiBump)
+        end
+
+        local antiBump = false
+
+        local AntiBumpToggle = ScreenSection:AddToggle("AntiBump", {
+            Title = "Anti Bump",
+            Description = "Slide off players instead of getting stopped when you run into them",
+            Default = false
+        })
+
+        AntiBumpToggle:OnChanged(function(value)
+            antiBump = value
+        end)
+
+        if okReq and type(Collision) == "table" and type(Collision.GetVelocityDot) == "function" then
+            local originalVelocityDot = Collision.GetVelocityDot
+
+            local function isMine(self)
+                local ok, name = pcall(function() return self.Character.model.Name end)
+                return ok and name == player.Name
+            end
+
+            Collision.GetVelocityDot = function(self, ...)
+                if antiBump and isMine(self) then
+                    return -2 -- below any possible dot, so the "push straight back" branch never runs
+                end
+                return originalVelocityDot(self, ...)
+            end
+
+            env.RestoreAntiBump = function()
+                antiBump = false
+                Collision.GetVelocityDot = originalVelocityDot
+                env.RestoreAntiBump = nil
+            end
+        else
+            warn("[AntiBump] Collision.GetVelocityDot not found")
+        end
+    end
+
+end
+
+-- Defense: Block Assist (Y only reaches the game when a nearby opponent is shooting or the ball is loose)
+do
+    local ALLOWED_PLACES = {
+        [91792475213200] = true,
+        [112125110590385] = true,
+        [87211042847754] = true,
+        [80324896626095] = true,
+        [118669925076970] = true, -- Park
+        [137939444694121] = true, -- Public gym
+        [119587547774646] = true, -- Private gym
+        [133311125103681] = true, -- Large private gym
+        [138505112166361] = true, -- Blacktop (matchmaking games)
+        [104645279125178] = true, -- Rec
+        [113883239895081] = true, -- League
+        [115776365257536] = true, -- Plaza
+    }
+
+    --  ---- SETTINGS ----
+    local BLOCK_KEYS = { Enum.KeyCode.ButtonY, Enum.KeyCode.Space }
+    local TRIGGER_ACTIONS = { Shooting = true, Dunking = true, ContactLayup = true, ClutchLayup = true }
+    local MAX_DISTANCE = 13             -- shooter must be this close (studs)
+    local TEAM_CHECK = true             -- teammates shooting don't unlock it
+    local LOOSE_BALL_UNLOCK = true      -- Y also works on a loose ball (rebounds)
+    local BALL_NAMES = { ball = true, basketball = true }
+    local MOVED_WITHIN = 0.75           -- ball must have moved in the last N seconds
+    local MOVE_EPSILON = 0.02           -- studs per frame that counts as moving
+    local REBOUND_DISTANCE = 40         -- ignore loose balls farther than this (studs)
+    local PRINT_DEBUG = false
+
+    local env = getgenv()
+
+    -- stop a copy from a previous hub load or the standalone script
+    if env.MiscYLock then
+        pcall(env.MiscYLock.stop)
+        env.MiscYLock = nil
+    end
+
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local UserInputService = game:GetService("UserInputService")
+    local ContextActionService = game:GetService("ContextActionService")
+    local LocalPlayer = Players.LocalPlayer
+
+    local function dprint(...)
+        if PRINT_DEBUG then print("[block assist]", ...) end
+    end
+
+    local function startBlockAssist()
+        if env.MiscYLock then return end
+
+        local RUN = { alive = true, conns = {}, onStop = {} }
+        env.MiscYLock = RUN
+
+        local function reg(conn)
+            RUN.conns[#RUN.conns + 1] = conn
+            return conn
+        end
+
+        RUN.stop = function()
+            RUN.alive = false
+            for _, f in ipairs(RUN.onStop) do pcall(f) end
+            table.clear(RUN.onStop)
+            for _, c in ipairs(RUN.conns) do
+                pcall(function() c:Disconnect() end)
+            end
+            table.clear(RUN.conns)
+        end
+
+        --  ---- CHARACTER HELPERS ----
+        local function getRoot(model)
+            return model:FindFirstChild("HumanoidRootPart")
+                or model.PrimaryPart
+                or model:FindFirstChild("Torso")
+                or model:FindFirstChild("UpperTorso")
+                or model:FindFirstChildWhichIsA("BasePart")
+        end
+
+        local function getMyRoot()
+            if LocalPlayer.Character then
+                local r = getRoot(LocalPlayer.Character)
+                if r then return r end
+            end
+            local chars = workspace:FindFirstChild("Characters")
+            local m = chars and chars:FindFirstChild(LocalPlayer.Name)
+            return m and getRoot(m)
+        end
+
+        local function isMine(model)
+            if model == LocalPlayer.Character then return true end
+            return model.Name == LocalPlayer.Name
+        end
+
+        local function ownerOf(model)
+            return Players:GetPlayerFromCharacter(model) or Players:FindFirstChild(model.Name)
+        end
+
+        local function isTeammate(model)
+            if not TEAM_CHECK then return false end
+            local myChar = LocalPlayer.Character
+            local chars = workspace:FindFirstChild("Characters")
+            local mine = chars and chars:FindFirstChild(LocalPlayer.Name) or myChar
+            local t, myT = model:GetAttribute("Team"), mine and mine:GetAttribute("Team")
+            if type(t) == "number" and type(myT) == "number" then
+                return t ~= 0 and t == myT
+            end
+            local plr = ownerOf(model)
+            if not plr or plr.Team == nil or LocalPlayer.Team == nil then return false end
+            return plr.Team == LocalPlayer.Team
+        end
+
+        --  ---- SHOOTER CHECK ----
+        local function candidates()
+            local list, seen = {}, {}
+            local chars = workspace:FindFirstChild("Characters")
+            if chars then
+                for _, m in ipairs(chars:GetChildren()) do
+                    if m:IsA("Model") and not seen[m] then seen[m] = true; list[#list + 1] = m end
+                end
+            end
+            for _, plr in ipairs(Players:GetPlayers()) do
+                local m = plr.Character
+                if plr ~= LocalPlayer and m and not seen[m] then seen[m] = true; list[#list + 1] = m end
+            end
+            return list
+        end
+
+        local function shooterNearby()
+            local myRoot = getMyRoot()
+            if not myRoot then return nil end
+            for _, m in ipairs(candidates()) do
+                if not isMine(m) and TRIGGER_ACTIONS[m:GetAttribute("Action")] and not isTeammate(m) then
+                    local r = getRoot(m)
+                    if r and (r.Position - myRoot.Position).Magnitude <= MAX_DISTANCE then
+                        return m
+                    end
+                end
+            end
+            return nil
+        end
+
+        --  ---- LOOSE BALL CHECK ----
+        local function isCharacter(model)
+            if not model or not model:IsA("Model") then return false end
+            if model:FindFirstChildOfClass("Humanoid") then return true end
+            local chars = workspace:FindFirstChild("Characters")
+            return chars ~= nil and model.Parent == chars
+        end
+
+        local function heldBy(part)
+            local chars = workspace:FindFirstChild("Characters")
+            if chars then
+                for _, c in ipairs(chars:GetChildren()) do
+                    local a = c:FindFirstChild("Attributes")
+                    local v = a and a:FindFirstChild("Basketball")
+                    if v and v.Value == part then return c end
+                end
+            end
+            local m = part:FindFirstAncestorOfClass("Model")
+            while m do
+                if isCharacter(m) then return m end
+                m = m:FindFirstAncestorOfClass("Model")
+            end
+            local root = part.AssemblyRootPart
+            if root and root ~= part then
+                local rm = root:FindFirstAncestorOfClass("Model")
+                if isCharacter(rm) then return rm end
+            end
+            return nil
+        end
+
+        local function findBalls()
+            local list = {}
+            local folder = workspace:FindFirstChild("Basketballs")
+            local scan = folder and folder:GetChildren() or workspace:GetDescendants()
+            local cache = workspace:FindFirstChild("CharacterCache")
+            for _, d in ipairs(scan) do
+                if d:IsA("BasePart") and BALL_NAMES[d.Name:lower()]
+                    and not (cache and d:IsDescendantOf(cache)) then
+                    list[#list + 1] = d
+                end
+            end
+            if #list == 0 then dprint("no ball found, check BALL_NAMES") end
+            return list
+        end
+
+        local lastPos = {}
+        local lastMoved = {}
+
+        reg(RunService.Heartbeat:Connect(function()
+            local now = os.clock()
+            local folder = workspace:FindFirstChild("Basketballs")
+            if not folder then return end
+            for _, b in ipairs(folder:GetChildren()) do
+                if b:IsA("BasePart") then
+                    local p = b.Position
+                    local prev = lastPos[b]
+                    if prev and (p - prev).Magnitude > MOVE_EPSILON then lastMoved[b] = now end
+                    lastPos[b] = p
+                end
+            end
+        end))
+
+        local function looseBall()
+            if not LOOSE_BALL_UNLOCK then return nil end
+            local myRoot = getMyRoot()
+            local now = os.clock()
+            for _, b in ipairs(findBalls()) do
+                local holder = heldBy(b)
+                local owner = b:GetAttribute("Owner")
+                if holder or (owner ~= nil and owner ~= "") then
+                    -- someone has it
+                elseif now - (lastMoved[b] or -math.huge) > MOVED_WITHIN then
+                    -- sitting still: rack ball or dead ball
+                elseif myRoot and (b.Position - myRoot.Position).Magnitude > REBOUND_DISTANCE then
+                    -- too far (another court)
+                else
+                    return b
+                end
+            end
+            return nil
+        end
+
+        --  ---- FILTER ----
+        local blockSet = {}
+        for _, k in ipairs(BLOCK_KEYS) do blockSet[k] = true end
+
+        local swallowed = {}
+
+        local function shouldBlock(input, began)
+            if not RUN.alive or not blockSet[input.KeyCode] then return false end
+            if began then
+                -- I have the ball: Y is an offense button then, never block it
+                local chars = workspace:FindFirstChild("Characters")
+                local me = chars and chars:FindFirstChild(LocalPlayer.Name) or LocalPlayer.Character
+                local a = me and me:FindFirstChild("Attributes")
+                local bv = a and a:FindFirstChild("Basketball")
+                if (bv and bv.Value ~= nil) or (me and me:GetAttribute("Basketball")) then
+                    swallowed[input.KeyCode] = nil
+                    dprint(input.KeyCode.Name .. " allowed -> you have the ball")
+                    return false
+                end
+                local who = shooterNearby()
+                local loose = not who and looseBall()
+                if loose then who = loose end
+                swallowed[input.KeyCode] = (who == nil) or nil
+                if loose then
+                    dprint(input.KeyCode.Name .. " allowed -> loose ball")
+                elseif who then
+                    dprint(input.KeyCode.Name .. " allowed -> " .. who.Name .. " is shooting")
+                else
+                    dprint(input.KeyCode.Name .. " blocked (nobody near is shooting)")
+                end
+                return who == nil
+            end
+            local was = swallowed[input.KeyCode] == true
+            swallowed[input.KeyCode] = nil
+            return was
+        end
+
+        --  ---- 1. CONTEXTACTIONSERVICE SINK ----
+        local ACTION_NAME = "MiscYLock"
+        ContextActionService:BindActionAtPriority(ACTION_NAME, function(_, state, input)
+            local began = state == Enum.UserInputState.Begin
+            if state ~= Enum.UserInputState.Begin and state ~= Enum.UserInputState.End then
+                return Enum.ContextActionResult.Pass
+            end
+            if began then
+                if swallowed[input.KeyCode] ~= nil then
+                    return Enum.ContextActionResult.Sink
+                end
+                return shouldBlock(input, true) and Enum.ContextActionResult.Sink or Enum.ContextActionResult.Pass
+            end
+            return swallowed[input.KeyCode] and Enum.ContextActionResult.Sink or Enum.ContextActionResult.Pass
+        end, false, 100000, table.unpack(BLOCK_KEYS))
+
+        RUN.onStop[#RUN.onStop + 1] = function()
+            ContextActionService:UnbindAction(ACTION_NAME)
+        end
+
+        --  ---- 2. USERINPUTSERVICE LISTENER WRAP ----
+        local canWrap = typeof(getconnections) == "function"
+        local wrapped = {}   -- listener function -> true (keyed by function, not connection)
+        local ourFns = {}    -- our wrapper functions, so we never wrap ourselves
+        local decision = {}  -- input object -> blocked? (one decision per press)
+
+        local function decide(input, began)
+            local d = decision[input]
+            if d == nil then
+                d = shouldBlock(input, began)
+                decision[input] = d
+                task.defer(function() decision[input] = nil end)
+            end
+            return d
+        end
+
+        local function wrapSignal(signal, began)
+            local ok, list = pcall(getconnections, signal)
+            if not ok or type(list) ~= "table" then return end
+            for _, c in ipairs(list) do
+                local fn = c.Function
+                if type(fn) == "function" and not wrapped[fn] and not ourFns[fn] then
+                    local okDisable = pcall(function() c:Disable() end)
+                    if okDisable then
+                        wrapped[fn] = true
+                        local wrapper = function(input, gp)
+                            if blockSet[input.KeyCode] and decide(input, began) then return end
+                            fn(input, gp)
+                        end
+                        ourFns[wrapper] = true
+                        reg(signal:Connect(wrapper))
+                        RUN.onStop[#RUN.onStop + 1] = function() c:Enable() end
+                    end
+                end
+            end
+        end
+
+        if canWrap then
+            local lastScan = -1
+            reg(RunService.Heartbeat:Connect(function()
+                if os.clock() - lastScan < 1 then return end
+                lastScan = os.clock()
+                wrapSignal(UserInputService.InputBegan, true)
+                wrapSignal(UserInputService.InputEnded, false)
+            end))
+        else
+            dprint("no getconnections in this executor, only the ContextActionService block is active")
+        end
+    end
+
+    local function stopBlockAssist()
+        if env.MiscYLock then
+            pcall(env.MiscYLock.stop)
+            env.MiscYLock = nil
+        end
+    end
+
+    local BlockingSection = Tabs.Defense:AddSection("Blocking")
+
+    local BlockAssist = BlockingSection:AddToggle("BlockAssist", {
+        Title = "Block Assist",
+        Description = "Space / Y (Triangle) only blocks when a nearby opponent goes up with a shot, dunk or layup, or the ball is loose",
+        Default = false
+    })
+
+    BlockingSection:AddSlider("BlockDistance", {
+        Title = "Block Distance",
+        Description = "How close the opponent has to be (studs)",
+        Default = MAX_DISTANCE,
+        Min = 5,
+        Max = 30,
+        Rounding = 0,
+        Callback = function(value)
+            MAX_DISTANCE = tonumber(value) or 13
+        end
+    })
+
+    -- which opponent actions unlock the block (read live on every press)
+    local ACTION_TOGGLES = {
+        { Id = "BlockOnShooting", Title = "Block Shots", Action = "Shooting" },
+        { Id = "BlockOnDunking", Title = "Block Dunks", Action = "Dunking" },
+        { Id = "BlockOnContactLayup", Title = "Block Contact Layups", Action = "ContactLayup" },
+        { Id = "BlockOnClutchLayup", Title = "Block Clutch Layups", Action = "ClutchLayup" },
+    }
+
+    for _, t in ipairs(ACTION_TOGGLES) do
+        local toggle = BlockingSection:AddToggle(t.Id, {
+            Title = t.Title,
+            Default = true
+        })
+        toggle:OnChanged(function(value)
+            TRIGGER_ACTIONS[t.Action] = value or nil
+        end)
+    end
+
+    BlockAssist:OnChanged(function(value)
+        if value then
+            if not ALLOWED_PLACES[game.PlaceId] then
+                Fluent:Notify({ Title = "Block Assist", Content = "Not available in this place", Duration = 5 })
+                return
+            end
+            startBlockAssist()
+        else
+            stopBlockAssist()
+        end
+    end)
+end
+
+-- Main: Dribble Glide
+-- During a dribble move the server sends a ServerVelocity and the client lerps toward it.
+-- Glide lerps toward ServerVelocity * multiplier instead, so the move carries you farther.
+-- The momentum then carries out of the move like normal.
+do
+    local env = getgenv()
+
+    if env.RestoreDribbleGlide then
+        pcall(env.RestoreDribbleGlide)
+    end
+
+    local GlideSettings = {
+        Enabled = false,
+        Power = 1.3,
+    }
+
+    -- move name -> toggle key, built from the game's own dribble config
+    -- Standing = done from a stand, Escape = done while moving ("forward")
+    local KINDS = {
+        { Id = "GlideCrossover", Title = "Crossovers", Type = "Crossover", Variant = "Standing" },
+        { Id = "GlideForwardCrossover", Title = "Forward Crossovers", Type = "Crossover", Variant = "Escape" },
+        { Id = "GlideForwardHezi", Title = "Forward Hezis", Type = "Hesitation", Variant = "Escape" },
+        { Id = "GlideStepBack", Title = "Step Backs", Type = "StepBack" },
+        { Id = "GlideSnatchBack", Title = "Snatch Backs", Type = "SnatchBack" },
+    }
+
+    local moveKind = {}  -- "Crossover 1" -> kind.Id (a name can exist in both variants)
+    local kindOn = {}    -- kind.Id -> enabled
+
+    pcall(function()
+        local cfg = require(game:GetService("ReplicatedStorage").Aero.Shared.Config.Game.Dribbling)
+        for _, kind in ipairs(KINDS) do
+            local moveType = cfg.Moves and cfg.Moves[kind.Type]
+            if type(moveType) == "table" then
+                for variant, moves in pairs(moveType) do
+                    if (kind.Variant == nil or kind.Variant == variant) and type(moves) == "table" then
+                        for name in pairs(moves) do
+                            moveKind[name] = moveKind[name] or {}
+                            moveKind[name][kind.Id] = true
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    local function shouldGlide(moveName)
+        local kinds = moveKind[moveName]
+        if not kinds then return false end
+        for id in pairs(kinds) do
+            if kindOn[id] then return true end
+        end
+        return false
+    end
+
+    local GlideSection = Tabs.Main:AddSection("Dribble Glide")
+
+    local GlideToggle = GlideSection:AddToggle("DribbleGlide", {
+        Title = "Dribble Glide",
+        Description = "Dribble moves carry you farther",
+        Default = false
+    })
+
+    GlideToggle:OnChanged(function(value)
+        GlideSettings.Enabled = value
+    end)
+
+    GlideSection:AddSlider("DribbleGlidePower", {
+        Title = "Glide Power",
+        Description = "1 = normal, higher = more glide",
+        Default = GlideSettings.Power,
+        Min = 1,
+        Max = 2,
+        Rounding = 2,
+        Callback = function(value)
+            GlideSettings.Power = math.clamp(tonumber(value) or 1.3, 1, 2)
+        end
+    })
+
+    for _, kind in ipairs(KINDS) do
+        kindOn[kind.Id] = true
+        local t = GlideSection:AddToggle(kind.Id, {
+            Title = kind.Title,
+            Default = true
+        })
+        t:OnChanged(function(value)
+            kindOn[kind.Id] = value
+        end)
+    end
+
+    local movement = env.LiveMovement
+    local base = type(movement) == "table" and movement.Types and movement.Types.Base
+
+    if type(base) ~= "table" or type(base.UpdateVelocity) ~= "function" then
+        warn("[Glide] movement not found (Movement Boost finds it)")
+    else
+        local original = base.UpdateVelocity
+        local MAX_SPEED = 27 -- the game zeroes anything over 27.5
+
+        local function glide(self, before, dt)
+            if not GlideSettings.Enabled or GlideSettings.Power <= 1 then return end
+            local mv = self.Movement
+            local st = mv.State
+            if st:GetAttribute("CanMove") then return end
+            if st:GetAttribute("Action") ~= "Dribbling" then return end
+            local sv = st:GetAttribute("ServerVelocity")
+            if typeof(sv) ~= "Vector3" then return end
+            if not shouldGlide(st:GetAttribute("LastDribblePackage")) then return end
+
+            local alpha = (tonumber(dt) or 0) / (st:GetAttribute("deltaTime") or 0.25)
+            local v = before:Lerp(sv * GlideSettings.Power, math.clamp(alpha, 0, 1))
+            if v ~= v then return end
+            if v.Magnitude > MAX_SPEED then v = v.Unit * MAX_SPEED end
+            mv.MovementVelocity.Velocity = v
+        end
+
+        local warned = false
+        -- instance field, so it sits in front of the Base type's method
+        base.UpdateVelocity = function(self, dt, ...)
+            local before = self.Movement.MovementVelocity.Velocity
+            local r = table.pack(original(self, dt, ...))
+            local ok, err = pcall(glide, self, before, dt)
+            if not ok and not warned then
+                warned = true -- runs every frame; warn once
+                warn("[Glide] " .. tostring(err))
+            end
+            return table.unpack(r, 1, r.n)
+        end
+
+        env.RestoreDribbleGlide = function()
+            GlideSettings.Enabled = false
+            if rawget(base, "UpdateVelocity") then
+                rawset(base, "UpdateVelocity", nil)
+            end
+            env.RestoreDribbleGlide = nil
+        end
+    end
+end
+
+-- Defense: Guard Assist
+-- The game has a built-in guard assist that only turns on for mobile players. This runs the
+-- same math for keyboard and controller: while you guard, your movement is pulled toward the
+-- spot in front of the ball handler (between them and the hoop they attack). You still steer;
+-- with no input you don't move.
+do
+    local env = getgenv()
+
+    if env.RestoreGuardAssist then
+        pcall(env.RestoreGuardAssist)
+    end
+
+    local GuardSettings = {
+        Enabled = false,
+        Strength = 0.425, -- the game's own value
+        Distance = 3.25,  -- studs in front of the handler (game's value)
+    }
+
+    local GuardSection = Tabs.Defense:AddSection("Guarding")
+
+    local GuardToggle = GuardSection:AddToggle("GuardAssist", {
+        Title = "Guard Assist",
+        Description = "Keeps you in front of the ball handler while you still move on your own",
+        Default = false
+    })
+
+    GuardToggle:OnChanged(function(value)
+        GuardSettings.Enabled = value
+    end)
+
+    GuardSection:AddSlider("GuardAssistStrength", {
+        Title = "Guard Assist Strength",
+        Description = "How hard it pulls you in front (45 = game default)",
+        Default = 45,
+        Min = 10,
+        Max = 100,
+        Rounding = 0,
+        Callback = function(value)
+            GuardSettings.Strength = math.clamp((tonumber(value) or 45) / 100, 0, 1)
+        end
+    })
+
+    GuardSection:AddSlider("GuardAssistDistance", {
+        Title = "Guard Distance",
+        Description = "How far in front of the ball handler to stay (studs)",
+        Default = GuardSettings.Distance,
+        Min = 1,
+        Max = 8,
+        Rounding = 1,
+        Callback = function(value)
+            GuardSettings.Distance = tonumber(value) or 3.25
+        end
+    })
+
+    local movement = env.LiveMovement
+    if type(movement) ~= "table" then
+        warn("[Guard] LiveMovement not found (Movement Boost finds it)")
+    else
+        local mt = getmetatable(movement)
+        local cls = mt and mt.__index
+        local original = type(cls) == "table" and cls.UpdateMoveDirection
+
+        if type(original) ~= "function" then
+            warn("[Guard] UpdateMoveDirection not found")
+        else
+            local FLAT = Vector3.new(1, 0, 1)
+
+            local function assist(self)
+                if not GuardSettings.Enabled or self.CurrentMovementType ~= "Guard" then return end
+                -- mobile already gets the game's own assist
+                local okMobile, mobile = pcall(function() return self.Modules.Components.Input.Mobile.Enabled end)
+                if okMobile and mobile then return end
+
+                local state = self.State
+                if not state:GetAttribute("CanMove") then return end
+                if state:GetAttribute("Action") == "Moving" and state:GetAttribute("ForceMoveDirection") then return end
+
+                local md = self.MoveDirection
+                local mag = md.Magnitude
+                if mag < 0.05 then return end -- no input: don't move you
+
+                local guard = self.Types and self.Types.Guard
+                local np = guard and guard.NearestPlayer
+                if not (np and np.attributes and np.attributes.Goal) then return end
+
+                local handlerPos = np.joints.HumanoidRootPart.object.Position
+                local toGoal = (np.attributes.Goal.Position - handlerPos) * FLAT
+                if toGoal.Magnitude < 1e-3 then return end
+
+                local toSpot = (handlerPos + toGoal.Unit * GuardSettings.Distance - self.Root.Position) * FLAT
+                if toSpot.Magnitude < 1e-3 then return end
+
+                local w = math.clamp(toSpot.Magnitude / 5, 0, 1) * GuardSettings.Strength
+                local dir = md.Unit * (1 - w) + toSpot.Unit * w
+                if dir.Magnitude < 1e-3 then return end
+
+                self.MoveDirection = dir.Unit * mag
+                self.forwardValue = self.Root.CFrame.LookVector:Dot(self.MoveDirection)
+                self.rightValue = self.Root.CFrame.RightVector:Dot(self.MoveDirection)
+            end
+
+            -- instance field, so it sits in front of the class method
+            local warned = false
+            movement.UpdateMoveDirection = function(self, ...)
+                local r = table.pack(original(self, ...))
+                local ok, err = pcall(assist, self)
+                if not ok and not warned then
+                    warned = true -- runs every frame; warn once
+                    warn("[Guard] " .. tostring(err))
+                end
+                return table.unpack(r, 1, r.n)
+            end
+
+            env.RestoreGuardAssist = function()
+                GuardSettings.Enabled = false
+                if rawget(movement, "UpdateMoveDirection") then
+                    rawset(movement, "UpdateMoveDirection", nil)
+                end
+                env.RestoreGuardAssist = nil
+            end
+        end
+    end
+end
+
+-- Misc: Fake Lag / Desync
+-- Your character is sent to the server ~60 times a second through
+-- ReplicatedStorage.Replication (an unreliable remote, so dropped packets are expected).
+-- Fake Lag only lets one through every N ms; Desync drops all of them while it's on.
+do
+    local env = getgenv()
+    local REMOTE = game:GetService("ReplicatedStorage"):FindFirstChild("Replication")
+
+    if env.RestoreDribbleLag then
+        pcall(env.RestoreDribbleLag)
+    end
+
+    local NetSettings = {
+        FakeLag = false,
+        Interval = 0.25, -- seconds between sent updates
+        Desync = false,
+        DribbleLag = false,
+        DribbleLagTime = 0.3, -- seconds frozen after each dribble move starts
+        DribbleLagUntil = 0,
+        PostLag = false,
+        PostLagTime = 0.3, -- seconds frozen after each hand switch in the post
+        PostLagUntil = 0,
+        SwitchLag = false,
+        SwitchLagTime = 0.3, -- seconds frozen after each regular hand switch
+        SwitchLagUntil = 0,
+    }
+    local lastSent = 0
+
+    -- runs inside the __namecall hook: no method calls (a:B()) in here
+    env.__fakeLagFilter = function(self)
+        if self ~= REMOTE then return false end
+        if NetSettings.Desync then return true end
+        if NetSettings.DribbleLag and os.clock() < NetSettings.DribbleLagUntil then return true end
+        if NetSettings.PostLag and os.clock() < NetSettings.PostLagUntil then return true end
+        if NetSettings.SwitchLag and os.clock() < NetSettings.SwitchLagUntil then return true end
+        if NetSettings.FakeLag then
+            local now = os.clock()
+            if now - lastSent < NetSettings.Interval then
+                return true
+            end
+            lastSent = now
+        end
+        return false
+    end
+
+    if not env.__fakeLagHooked then
+        env.__fakeLagHooked = true
+        local old
+        old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local f = env.__fakeLagFilter
+            if f and not checkcaller() then
+                local method = getnamecallmethod()
+                if method == "FireServer" then
+                    local ok, drop = pcall(f, self)
+                    setnamecallmethod(method)
+                    if ok and drop then return end
+                end
+            end
+            return old(self, ...)
+        end))
+    end
+
+    local NetSection = Tabs.Misc:AddSection("Network")
+
+    if not REMOTE then
+        NetSection:AddParagraph({
+            Title = "Fake Lag / Desync",
+            Content = "Replication remote not found in this place."
+        })
+    end
+
+    local FakeLagToggle = NetSection:AddToggle("FakeLag", {
+        Title = "Fake Lag",
+        Description = "Other players see you choppy / teleporting",
+        Default = false
+    })
+
+    FakeLagToggle:OnChanged(function(value)
+        NetSettings.FakeLag = value
+    end)
+
+    NetSection:AddSlider("FakeLagAmount", {
+        Title = "Lag Amount",
+        Description = "Milliseconds between position updates",
+        Default = 250,
+        Min = 50,
+        Max = 1000,
+        Rounding = 0,
+        Callback = function(value)
+            NetSettings.Interval = math.clamp((tonumber(value) or 250) / 1000, 0.05, 1)
+        end
+    })
+
+    local DesyncToggle = NetSection:AddToggle("Desync", {
+        Title = "Desync",
+        Description = "Others see you frozen where you were; turn off to snap back",
+        Default = false
+    })
+
+    DesyncToggle:OnChanged(function(value)
+        NetSettings.Desync = value
+    end)
+
+    -- DRIBBLE LAG: every time a dribble move starts, stop sending your position for a moment,
+    -- so others see you frozen at the start of the move and then snap to where you ended up.
+    local DribbleLagToggle = NetSection:AddToggle("DribbleLag", {
+        Title = "Dribble Lag",
+        Description = "Lag every time you do a dribble move",
+        Default = false
+    })
+
+    DribbleLagToggle:OnChanged(function(value)
+        NetSettings.DribbleLag = value
+        if not value then NetSettings.DribbleLagUntil = 0 end
+    end)
+
+    NetSection:AddSlider("DribbleLagTime", {
+        Title = "Dribble Lag Time",
+        Description = "How long each dribble lags (milliseconds)",
+        Default = 300,
+        Min = 100,
+        Max = 1000,
+        Rounding = 0,
+        Callback = function(value)
+            NetSettings.DribbleLagTime = math.clamp((tonumber(value) or 300) / 1000, 0.1, 1)
+        end
+    })
+
+    -- POST LAG: every time you switch hands in the post, stop sending your position for a moment
+    local PostLagToggle = NetSection:AddToggle("PostLag", {
+        Title = "Post Lag",
+        Description = "Lag every time you switch hands in the post",
+        Default = false
+    })
+
+    PostLagToggle:OnChanged(function(value)
+        NetSettings.PostLag = value
+        if not value then NetSettings.PostLagUntil = 0 end
+    end)
+
+    NetSection:AddSlider("PostLagTime", {
+        Title = "Post Lag Time",
+        Description = "How long each hand switch lags (milliseconds)",
+        Default = 300,
+        Min = 100,
+        Max = 1000,
+        Rounding = 0,
+        Callback = function(value)
+            NetSettings.PostLagTime = math.clamp((tonumber(value) or 300) / 1000, 0.1, 1)
+        end
+    })
+
+    -- SWITCH HAND LAG: every time you do the regular switch-hands dribble move (outside the post)
+    local SwitchLagToggle = NetSection:AddToggle("SwitchLag", {
+        Title = "Switch Hand Lag",
+        Description = "Lag every time you switch hands",
+        Default = false
+    })
+
+    SwitchLagToggle:OnChanged(function(value)
+        NetSettings.SwitchLag = value
+        if not value then NetSettings.SwitchLagUntil = 0 end
+    end)
+
+    NetSection:AddSlider("SwitchLagTime", {
+        Title = "Switch Hand Lag Time",
+        Description = "How long each hand switch lags (milliseconds)",
+        Default = 300,
+        Min = 100,
+        Max = 1000,
+        Rounding = 0,
+        Callback = function(value)
+            NetSettings.SwitchLagTime = math.clamp((tonumber(value) or 300) / 1000, 0.1, 1)
+        end
+    })
+
+    -- switch-hand move names from the game's dribble config ("SwitchHand 1", ...)
+    local switchMoves = {}
+    pcall(function()
+        local cfg = require(game:GetService("ReplicatedStorage").Aero.Shared.Config.Game.Dribbling)
+        for _, moves in pairs(cfg.Moves.SwitchHand) do
+            for name in pairs(moves) do switchMoves[name] = true end
+        end
+    end)
+
+    local function isSwitchMove(name)
+        return type(name) == "string" and (switchMoves[name] or name:find("^SwitchHand") ~= nil)
+    end
+
+    local lp = game:GetService("Players").LocalPlayer
+    local conns = {}
+    local charConn
+
+    local function onDribble()
+        if NetSettings.DribbleLag then
+            NetSettings.DribbleLagUntil = os.clock() + NetSettings.DribbleLagTime
+        end
+    end
+
+    local function hookChar(char)
+        for _, c in ipairs(conns) do c:Disconnect() end
+        table.clear(conns)
+        -- a new move sets LastDribblePackage; Action flips to "Dribbling" for the move
+        -- regular hand switch: a SwitchHand dribble move outside the post
+        -- (deferred so LastDribblePackage is set even if Action changed first)
+        local function checkSwitch()
+            task.defer(function()
+                if NetSettings.SwitchLag and not char:GetAttribute("InPost")
+                    and char:GetAttribute("Action") == "Dribbling"
+                    and isSwitchMove(char:GetAttribute("LastDribblePackage")) then
+                    NetSettings.SwitchLagUntil = os.clock() + NetSettings.SwitchLagTime
+                end
+            end)
+        end
+        table.insert(conns, char:GetAttributeChangedSignal("Action"):Connect(function()
+            if char:GetAttribute("Action") == "Dribbling" then onDribble() checkSwitch() end
+        end))
+        table.insert(conns, char:GetAttributeChangedSignal("LastDribblePackage"):Connect(function()
+            onDribble()
+            checkSwitch()
+        end))
+        -- switching hands flips the Hand attribute (L / R); only counts while posting up
+        table.insert(conns, char:GetAttributeChangedSignal("Hand"):Connect(function()
+            if NetSettings.PostLag and char:GetAttribute("InPost") then
+                NetSettings.PostLagUntil = os.clock() + NetSettings.PostLagTime
+            end
+        end))
+    end
+
+    local chars = workspace:FindFirstChild("Characters")
+    if chars then
+        local mine = chars:FindFirstChild(lp.Name)
+        if mine then hookChar(mine) end
+        charConn = chars.ChildAdded:Connect(function(c)
+            if c.Name == lp.Name then hookChar(c) end
+        end)
+    end
+
+    env.RestoreDribbleLag = function()
+        NetSettings.DribbleLag = false
+        NetSettings.PostLag = false
+        NetSettings.SwitchLag = false
+        for _, c in ipairs(conns) do c:Disconnect() end
+        table.clear(conns)
+        if charConn then charConn:Disconnect() end
+        env.RestoreDribbleLag = nil
+    end
+end
+
+-- Cosmetic: mascots (client-side, only you see it)
+do
+    local env = getgenv()
+    local lp = game:GetService("Players").LocalPlayer
+    local mascotFolder = game:GetService("ReplicatedStorage"):FindFirstChild("Accessories")
+    mascotFolder = mascotFolder and mascotFolder:FindFirstChild("Mascots")
+
+    if env.RestoreMascot then
+        pcall(env.RestoreMascot)
+    end
+
+    local names = { "None" }
+    if mascotFolder then
+        for _, m in ipairs(mascotFolder:GetChildren()) do
+            table.insert(names, m.Name)
+        end
+        table.sort(names, function(a, b)
+            if a == "None" then return true end
+            if b == "None" then return false end
+            return a < b
+        end)
+    end
+
+    local selected = "None"
+    local applied = false -- only clear a mascot we put on ourselves
+
+    -- the game's Appearance object for your current character
+    -- cached: scanning getgc(true) is heavy, so only rescan when the character changes
+    local cachedApp, cachedChar
+    local function getAppearance()
+        local chars = workspace:FindFirstChild("Characters")
+        local char = chars and chars:FindFirstChild(lp.Name)
+        if not char then return nil end
+        if cachedApp and cachedChar == char and char.Parent then
+            return cachedApp
+        end
+        for _, t in ipairs(getgc(true)) do
+            if type(t) == "table" then
+                local ok, m = pcall(rawget, t, "model")
+                if ok and m == char and rawget(t, "MascotPieces") ~= nil then
+                    cachedApp, cachedChar = t, char
+                    return t
+                end
+            end
+        end
+        return nil
+    end
+
+    local function applyMascot()
+        if selected == "None" and not applied then return true end
+        local app = getAppearance()
+        if not app then return false end
+        local ok, err = pcall(function()
+            -- keep it through the game's own appearance reloads
+            if type(app.appearanceData) == "table" then
+                app.appearanceData.Mascot = selected ~= "None" and selected or nil
+            end
+            if selected == "None" then
+                app:ClearMascot()
+                -- ApplyMascot deletes hair, facial hair and shoes; rebuild them
+                app:LoadAppearance()
+                applied = false
+            else
+                app:ApplyMascot(selected)
+                applied = true
+            end
+        end)
+        if not ok then
+            warn("[Mascot] " .. tostring(err))
+        end
+        return ok
+    end
+
+    ---------------------------------------------------------------
+    -- CLOTHES / SHOES / HATS (overrides on top of your real look)
+    ---------------------------------------------------------------
+    local okCfg, AccCfg = pcall(function()
+        return require(game:GetService("ReplicatedStorage").Aero.Shared.Config.Accessories)
+    end)
+    if not okCfg or type(AccCfg) ~= "table" then AccCfg = {} end
+
+    -- Kind: "list" = { {name, color} }, "string" = name, "shoes" = both feet
+    local CATEGORIES = {
+        { Key = "Shirt", Title = "Shirt", Kind = "string" },
+        { Key = "Jersey", Title = "Jersey", Kind = "string" },
+        { Key = "Pants", Title = "Pants", Kind = "string" },
+        { Key = "Compression", Title = "Compression (shows over shirt)", Kind = "list" },
+        { Key = "LegCompression", Title = "Leg Compression", Kind = "list" },
+        { Key = "Shoes", Title = "Shoes", Kind = "shoes" },
+        { Key = "Hats", Title = "Hat", Kind = "list" },
+        { Key = "Glasses", Title = "Glasses", Kind = "list" },
+        { Key = "Chain", Title = "Chain", Kind = "list" },
+        { Key = "Backpack", Title = "Backpack", Kind = "list" },
+        { Key = "Hair", Title = "Hair", Kind = "list" },
+        { Key = "FacialHair", Title = "Facial Hair", Kind = "list" },
+    }
+
+    local overrides = {}   -- Key -> item name or "None" (nil = your own)
+    local baseData, baseFor -- your real appearance data and which Appearance object it belongs to
+
+    local function deepCopy(t)
+        if type(t) ~= "table" then return t end
+        local r = {}
+        for k, v in pairs(t) do r[k] = deepCopy(v) end
+        return r
+    end
+
+    local function itemColor(key, name)
+        local info = AccCfg[key] and AccCfg[key][name]
+        if type(info) == "table" and info.Colorable then
+            return { 255, 255, 255 }
+        end
+        return key == "Shoes" and { 255, 255, 255 } or { 0, 0, 0 }
+    end
+
+    -- your real data + the hub's picks
+    local function merge(data)
+        data = deepCopy(data)
+        for _, cat in ipairs(CATEGORIES) do
+            local pick = overrides[cat.Key]
+            if pick then
+                if cat.Kind == "string" then
+                    data[cat.Key] = pick == "None" and "" or pick
+                elseif cat.Kind == "list" then
+                    data[cat.Key] = pick == "None" and {} or { { pick, itemColor(cat.Key, pick) } }
+                elseif cat.Kind == "shoes" then
+                    data[cat.Key] = pick == "None" and {} or {
+                        RightShoe = { pick, itemColor("Shoes", pick) },
+                        LeftShoe = { pick, itemColor("Shoes", pick) },
+                    }
+                end
+            end
+        end
+        -- the game layers Compression over Jersey over Shirt: picking a top
+        -- hides the layers above it unless you picked those too
+        local shirt, jersey = overrides.Shirt, overrides.Jersey
+        if shirt and shirt ~= "None" then
+            if jersey == nil then data.Jersey = "" end
+            if overrides.Compression == nil then data.Compression = {} end
+        elseif jersey and jersey ~= "None" then
+            if overrides.Compression == nil then data.Compression = {} end
+        end
+        if selected ~= "None" then
+            data.Mascot = selected
+        end
+        return data
+    end
+
+    -- hook the game's UpdateAppearance so server refreshes keep your picks
+    local function installHook(app)
+        local mt = getmetatable(app)
+        local cls = mt and mt.__index
+        if type(cls) ~= "table" or type(cls.UpdateAppearance) ~= "function" then return end
+        if not env.__origUpdateAppearance then
+            env.__origUpdateAppearance = cls.UpdateAppearance
+            env.__appearanceClass = cls
+        end
+        local orig = env.__origUpdateAppearance
+        cls.UpdateAppearance = function(self, data, ...)
+            local f = env.__cosmeticMerge
+            if f and type(data) == "table" then
+                local ok, merged = pcall(f, self, data)
+                if ok and merged then data = merged end
+            end
+            return orig(self, data, ...)
+        end
+    end
+
+    env.__cosmeticMerge = function(self, data)
+        if self ~= baseFor then return nil end
+        baseData = deepCopy(data) -- latest real look from the game
+        return merge(data)
+    end
+
+    local function refreshBase(app)
+        if baseFor ~= app then
+            baseData = deepCopy(app.appearanceData)
+            if applied then baseData.Mascot = nil end
+            baseFor = app
+            installHook(app)
+        end
+    end
+
+    local function applyClothes()
+        local app = getAppearance()
+        if not app then return false end
+        refreshBase(app)
+        local ok, err = pcall(function()
+            app:UpdateAppearance(baseData)
+        end)
+        if not ok then
+            warn("[Cosmetic] " .. tostring(err))
+        end
+        return ok
+    end
+
+    ---------------------------------------------------------------
+    -- UI
+    ---------------------------------------------------------------
+    local dropdowns = {} -- { dropdown, allValues, fixed = values always shown }
+    local MAX_SHOWN = 40 -- rows per dropdown; building hundreds freezes the game
+
+    local SearchSection = Tabs.Cosmetic:AddSection("Search")
+
+    local MascotSection = Tabs.Cosmetic:AddSection("Mascot")
+
+    local MascotDropdown = MascotSection:AddDropdown("Mascot", {
+        Title = "Mascot",
+        Description = "Wear a mascot (only visible to you)",
+        Values = names,
+        Multi = false,
+        Default = "None"
+    })
+
+    MascotDropdown:OnChanged(function(value)
+        selected = value
+        task.spawn(function()
+            local app = getAppearance()
+            if app then refreshBase(app) end
+            applyMascot()
+        end)
+    end)
+
+    -- only a handful of mascots, so they always all show
+    table.insert(dropdowns, { dropdown = MascotDropdown, all = names, fixed = names })
+
+    local ClothesSection = Tabs.Cosmetic:AddSection("Clothes & Accessories")
+
+    for _, cat in ipairs(CATEGORIES) do
+        local items = {}
+        if type(AccCfg[cat.Key]) == "table" then
+            for name in pairs(AccCfg[cat.Key]) do
+                table.insert(items, tostring(name))
+            end
+        end
+        table.sort(items)
+
+        local values = { "Default", "None" }
+        for _, n in ipairs(items) do table.insert(values, n) end
+
+        -- Fluent builds a UI row per value and that freezes the game (12 lists x 40 rows took
+        -- ~4s). Start with just Default / None; the Search box fills in matching items.
+        local dd = ClothesSection:AddDropdown("Cosmetic_" .. cat.Key, {
+            Title = cat.Title,
+            Description = #items .. " items (use Search to show them)  -  Default = your own",
+            Values = { "Default", "None" },
+            Multi = false,
+            Default = "Default"
+        })
+
+        local first = true
+        dd:OnChanged(function(value)
+            local new = value ~= "Default" and value or nil
+            if first and new == nil then first = false return end -- don't touch your look on load
+            first = false
+            overrides[cat.Key] = new
+            task.spawn(applyClothes)
+        end)
+
+        table.insert(dropdowns, { dropdown = dd, all = values, fixed = { "Default", "None" } })
+    end
+
+    SearchSection:AddInput("CosmeticSearch", {
+        Title = "Search",
+        Default = "",
+        Placeholder = "Type an item name, then press Enter",
+        Numeric = false,
+        Finished = true, -- filter on Enter, not every keystroke (rebuilding ~1000 entries is heavy)
+        Callback = function(query)
+            local q = tostring(query or ""):lower()
+            for _, entry in ipairs(dropdowns) do
+                local filtered = {}
+                local seen = {}
+                local function add(v)
+                    if not seen[v] then seen[v] = true table.insert(filtered, v) end
+                end
+                for _, v in ipairs(entry.fixed) do add(v) end
+                local current = entry.dropdown.Value
+                if current then add(current) end
+                local count = 0
+                if q ~= "" then -- empty search: back to the short list
+                    for _, v in ipairs(entry.all) do
+                        if count >= MAX_SHOWN then break end
+                        if not seen[v] and v:lower():find(q, 1, true) then
+                            add(v)
+                            count += 1
+                        end
+                    end
+                end
+                pcall(function() entry.dropdown:SetValues(filtered) end)
+                task.wait() -- one list per frame so a broad search doesn't freeze the game
+            end
+        end
+    })
+
+    -- re-apply after respawn / new court character
+    local charConn
+    local chars = workspace:FindFirstChild("Characters")
+    if chars then
+        charConn = chars.ChildAdded:Connect(function(c)
+            if c.Name ~= lp.Name then return end
+            if selected == "None" and next(overrides) == nil then return end
+            for _ = 1, 20 do
+                task.wait(0.5)
+                local app = getAppearance()
+                if app then
+                    refreshBase(app)
+                    if next(overrides) ~= nil then applyClothes() end
+                    if selected ~= "None" then applyMascot() end
+                    break
+                end
+            end
+        end)
+    end
+
+    env.RestoreMascot = function()
+        if charConn then charConn:Disconnect() end
+        env.__cosmeticMerge = nil
+        local hadOverrides = next(overrides) ~= nil
+        table.clear(overrides)
+        if selected ~= "None" then
+            selected = "None"
+            applyMascot()
+        end
+        if hadOverrides and baseData and baseFor then
+            pcall(function() baseFor:UpdateAppearance(baseData) end)
+        end
+        if env.__appearanceClass and env.__origUpdateAppearance then
+            env.__appearanceClass.UpdateAppearance = env.__origUpdateAppearance
+        end
+        env.RestoreMascot = nil
+    end
+end
+
+-- Settings: Streamer Mode (replaces your name wherever it shows, only on your screen)
+do
+    local env = getgenv()
+    local lp = game:GetService("Players").LocalPlayer
+
+    if env.RestoreStreamer then
+        pcall(env.RestoreStreamer)
+    end
+
+    local realNames = { lp.Name }
+    if lp.DisplayName ~= lp.Name then
+        table.insert(realNames, lp.DisplayName)
+    end
+    table.sort(realNames, function(a, b) return #a > #b end)
+
+    local enabled = false
+    local customName = "Player"
+    local originals = setmetatable({}, { __mode = "k" }) -- text object -> its real text
+    local lastSet = setmetatable({}, { __mode = "k" })   -- text object -> text we set
+    local watched = setmetatable({}, { __mode = "k" })
+    local conns = {}
+
+    local function escapePattern(s)
+        return (s:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"))
+    end
+
+    local function hasName(text)
+        for _, n in ipairs(realNames) do
+            if text:find(n, 1, true) then return true end
+        end
+        return false
+    end
+
+    local function hideNames(text)
+        local rep = customName:gsub("%%", "%%%%")
+        for _, n in ipairs(realNames) do
+            text = text:gsub(escapePattern(n), rep)
+        end
+        return text
+    end
+
+    local function process(obj)
+        if not enabled then return end
+        local ok, text = pcall(function() return obj.Text end)
+        if not ok or type(text) ~= "string" or text == lastSet[obj] then return end
+        if hasName(text) then
+            originals[obj] = text
+            local new = hideNames(text)
+            lastSet[obj] = new
+            obj.Text = new
+        end
+    end
+
+    local function watch(obj)
+        if watched[obj] then return end
+        if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then return end
+        watched[obj] = true
+        table.insert(conns, obj:GetPropertyChangedSignal("Text"):Connect(function()
+            process(obj)
+        end))
+        process(obj)
+    end
+
+    local function roots()
+        local list = { lp:FindFirstChildOfClass("PlayerGui"), workspace }
+        pcall(function() table.insert(list, game:GetService("CoreGui")) end)
+        return list
+    end
+
+    local function start()
+        for _, root in ipairs(roots()) do
+            if root then
+                pcall(function()
+                    for _, d in ipairs(root:GetDescendants()) do watch(d) end
+                end)
+                table.insert(conns, root.DescendantAdded:Connect(function(d)
+                    if d:IsA("TextLabel") or d:IsA("TextButton") then
+                        task.defer(watch, d)
+                    end
+                end))
+            end
+        end
+    end
+
+    local function stop()
+        for _, c in ipairs(conns) do c:Disconnect() end
+        table.clear(conns)
+        for obj, orig in pairs(originals) do
+            pcall(function()
+                if obj.Parent and obj.Text == lastSet[obj] then
+                    obj.Text = orig
+                end
+            end)
+        end
+        table.clear(originals)
+        table.clear(lastSet)
+        table.clear(watched)
+    end
+
+    local StreamerSection = Tabs.Settings:AddSection("Streamer Mode")
+
+    local StreamerToggle = StreamerSection:AddToggle("StreamerMode", {
+        Title = "Streamer Mode",
+        Description = "Show a custom name instead of yours (only on your screen)",
+        Default = false
+    })
+
+    StreamerSection:AddInput("StreamerName", {
+        Title = "Custom Name",
+        Default = "Player",
+        Placeholder = "Name to show",
+        Numeric = false,
+        Finished = true,
+        Callback = function(value)
+            value = tostring(value or "")
+            if value == "" then value = "Player" end
+            if value == customName then return end
+            customName = value
+            if enabled then
+                stop()
+                start()
+            end
+        end
+    })
+
+    StreamerToggle:OnChanged(function(value)
+        if value == enabled then return end
+        enabled = value
+        if enabled then start() else stop() end
+    end)
+
+    env.RestoreStreamer = function()
+        enabled = false
+        stop()
+        env.RestoreStreamer = nil
+    end
+end
+
+-- Settings: theme + config system
+SaveManager:SetLibrary(Fluent)
+InterfaceManager:SetLibrary(Fluent)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({})
+InterfaceManager:SetFolder("FluentScriptHub")
+SaveManager:SetFolder("FluentScriptHub/specific-game")
+InterfaceManager:BuildInterfaceSection(Tabs.Settings)
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+Window:SelectTab(1)
+if START_HIDDEN then
+    -- controlled from the external app: start minimized (LeftControl still opens it)
+    Window.Minimized = true
+    Window.Root.Visible = false
+else
+    Fluent:Notify({ Title = "Fluent", Content = "The script has been loaded.", Duration = 8 })
+end
+SaveManager:LoadAutoloadConfig()
