@@ -1,4 +1,4 @@
--- Fluent hub: Main / Player / Defense / Misc / Settings
+-- slime.cc: Main / Player / Defense / Misc / Settings
 -- Re-running this closes the previous window first.
 
 -- remove the previously loaded Fluent window
@@ -29,14 +29,14 @@ local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.
 getgenv().FluentUI = Fluent
 
 local Window = Fluent:CreateWindow({
-    Title = "302 " .. Fluent.Version,
+    Title = "JENI",
     SubTitle = "by a cool person",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     -- the blur may be detectable; false disables it. Off when the menu starts hidden
     -- (fluent_hub_hidden.lua), otherwise its glass panel stays on screen.
     Acrylic = not START_HIDDEN,
-    Theme = "Dark",
+    Theme = "Amethyst",
     MinimizeKey = Enum.KeyCode.LeftControl
 })
 
@@ -51,6 +51,25 @@ local Tabs = {
 }
 
 local Options = Fluent.Options
+
+-- remember each toggle's display name (Fluent doesn't keep it) for the webhook
+local ToggleTitles = {}
+local function trackToggles(container)
+    local addToggle = container.AddToggle
+    container.AddToggle = function(self, id, cfg)
+        ToggleTitles[id] = cfg and cfg.Title or id
+        return addToggle(self, id, cfg)
+    end
+    local addSection = container.AddSection
+    if addSection then
+        container.AddSection = function(self, ...)
+            local section = addSection(self, ...)
+            trackToggles(section)
+            return section
+        end
+    end
+end
+for _, tab in pairs(Tabs) do trackToggles(tab) end
 
 do
     -- Main: Auto Release (built into the hub; the toggle below turns it on/off)
@@ -2372,6 +2391,67 @@ if START_HIDDEN then
     Window.Minimized = true
     Window.Root.Visible = false
 else
-    Fluent:Notify({ Title = "Fluent", Content = "The script has been loaded.", Duration = 8 })
+    Fluent:Notify({ Title = "JENI", Content = "The script has been loaded.", Duration = 8 })
 end
 SaveManager:LoadAutoloadConfig()
+
+-- execution webhook: player, HWID, avatar and what's toggled on.
+-- Waits a few seconds so autoload / the external app's saved settings are applied first.
+task.delay(5, function()
+    local WEBHOOK = "https://discord.com/api/webhooks/1571453944494817321/7xDCly-pSG6uBSqgHPICUfoAspBH1u33P4FDiOW5J7rBwqTawcnu7R-TZOCfBpGS0PsF"
+    local req = request or http_request or (syn and syn.request)
+    if not req then return end
+    local HttpService = game:GetService("HttpService")
+    local plr = game:GetService("Players").LocalPlayer
+
+    local hwid = "unknown"
+    pcall(function()
+        hwid = (gethwid and gethwid()) or game:GetService("RbxAnalyticsService"):GetClientId()
+    end)
+
+    local avatar
+    pcall(function()
+        local res = req({
+            Url = "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" .. plr.UserId .. "&size=420x420&format=Png",
+            Method = "GET"
+        })
+        avatar = HttpService:JSONDecode(res.Body).data[1].imageUrl
+    end)
+
+    local on = {}
+    for id, opt in pairs(Options) do
+        if opt.Type == "Toggle" and opt.Value == true then
+            table.insert(on, ToggleTitles[id] or id)
+        end
+    end
+    table.sort(on)
+    local toggled = #on > 0 and ("• " .. table.concat(on, "\n• ")) or "nothing"
+    if #toggled > 1024 then toggled = toggled:sub(1, 1020) .. "..." end
+
+    local gameName = tostring(game.PlaceId)
+    pcall(function()
+        gameName = game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name
+    end)
+
+    local embed = {
+        title = "JENI executed",
+        color = 0x7CFC00,
+        thumbnail = avatar and { url = avatar } or nil,
+        fields = {
+            { name = "Player", value = plr.DisplayName .. " (@" .. plr.Name .. ")\n[Profile](https://www.roblox.com/users/" .. plr.UserId .. "/profile)", inline = true },
+            { name = "User ID", value = tostring(plr.UserId), inline = true },
+            { name = "Executor", value = identifyexecutor and tostring((identifyexecutor())) or "unknown", inline = true },
+            { name = "HWID", value = "```" .. tostring(hwid) .. "```", inline = false },
+            { name = "Game", value = gameName .. " (" .. game.PlaceId .. ")", inline = false },
+            { name = "Toggled On (" .. #on .. ")", value = toggled, inline = false },
+        },
+        timestamp = DateTime.now():ToIsoDate(),
+    }
+
+    pcall(req, {
+        Url = WEBHOOK,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = HttpService:JSONEncode({ username = "JENI", embeds = { embed } })
+    })
+end)
