@@ -1,6 +1,40 @@
 -- slime.cc: Main / Player / Defense / Misc / Settings
 -- Re-running this closes the previous window first.
 
+-- Re-arm after every teleport. getgenv() -- and every hook the hub installs into it
+-- (Movement Boost, Dribble Glide, Guard Assist, Reach) -- is WIPED on each teleport, so in
+-- blacktop the hub silently dies the instant you load into a match. queue_on_teleport survives
+-- the wipe: it re-runs this file in the fresh server, re-installing every hook (and re-arming
+-- this same block for the next teleport). Safe because re-running closes the old window first.
+do
+    -- "Execute on Teleport" (Settings) writes this marker to DISABLE the re-arm; default (no marker) = on.
+    local tpOff = false
+    pcall(function() tpOff = (isfile and isfile("fluent_hub_tp_off.txt")) or false end)
+    local qot = queue_on_teleport or (syn and syn.queue_on_teleport)
+    if qot and not tpOff then
+        pcall(qot, [==[
+            repeat task.wait() until game:IsLoaded()
+            if isfile and isfile("fluent_hub_tp_off.txt") then return end
+            -- wait for the court services, NOT CharacterAdded: in this rig game player.Character
+            -- stays nil, so CharacterAdded:Wait() would hang forever. Aero/InputService existing
+            -- means the place is actually ready for the hub's hooks to bind.
+            local RS = game:GetService("ReplicatedStorage")
+            local aero = RS:WaitForChild("Aero", 30)
+            local ars = aero and aero:WaitForChild("AeroRemoteServices", 30)
+            if ars then ars:WaitForChild("InputService", 30) end
+            task.wait(1.5)
+            -- tell the reloaded hub this is a teleport reload, so it recovers hidden/external
+            -- mode from the disk marker instead of showing the full menu + "loaded" toast.
+            getgenv().__hubTeleportReload = true
+            local ok, src = pcall(readfile, "fluent_hub.lua")
+            if ok and src then
+                local f = loadstring(src)
+                if f then pcall(f) end
+            end
+        ]==])
+    end
+end
+
 -- remove the previously loaded Fluent window
 if getgenv().FluentUI then
     pcall(function() getgenv().FluentUI:Destroy() end)
@@ -22,11 +56,47 @@ else
 end
 task.wait(0.2)
 
+-- External/hidden mode. fluent_hub_hidden.lua sets getgenv().HubHideMenu before loading us, and
+-- hub_external.py drives everything from its own window. That flag lives in getgenv(), which is
+-- WIPED on every teleport - so after a teleport the re-arm reload (which sets __hubTeleportReload)
+-- has to recover the hidden state from a disk marker, or the full menu + "loaded" notification
+-- would pop up on every teleport even while you're running external.
+local HUB_EXTERNAL_MARKER = "fluent_hub_external.txt"
+local function markerExists()
+    local ok, r = pcall(function() return isfile and isfile(HUB_EXTERNAL_MARKER) end)
+    return ok and r
+end
+local isTeleportReload = getgenv().__hubTeleportReload == true
+getgenv().__hubTeleportReload = nil
+local freshExternal = getgenv().HubHideMenu == true
+getgenv().HubHideMenu = nil
+
+-- Hidden when the external loader just set the flag, OR this is a teleport reload and the
+-- marker says we were in external mode before the teleport.
+local START_HIDDEN = freshExternal or (isTeleportReload and markerExists())
+
+if freshExternal then
+    -- entering external mode: persist it so teleport reloads stay hidden too
+    pcall(function() writefile(HUB_EXTERNAL_MARKER, "1") end)
+elseif not isTeleportReload then
+    -- a fresh MANUAL load with no hide flag = you want the menu visible from now on, so leave
+    -- external mode. (A teleport reload must NOT clear it - that's exactly how it persists.)
+    pcall(function() if markerExists() and delfile then delfile(HUB_EXTERNAL_MARKER) end end)
+end
 
 local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
 local SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua"))()
 local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua"))()
 getgenv().FluentUI = Fluent
+
+-- Silent Mode (Settings): suppress on-screen notifications. Persisted to a disk marker so it
+-- survives teleport reloads. Keep the real Notify so the toggle can restore it.
+getgenv().__hubRealNotify = getgenv().__hubRealNotify or Fluent.Notify
+do
+    local silent = false
+    pcall(function() silent = (isfile and isfile("fluent_hub_silent.txt")) or false end)
+    if silent then Fluent.Notify = function() end end
+end
 
 local Window = Fluent:CreateWindow({
     Title = "JENI",
@@ -37,8 +107,21 @@ local Window = Fluent:CreateWindow({
     -- (fluent_hub_hidden.lua), otherwise its glass panel stays on screen.
     Acrylic = not START_HIDDEN,
     Theme = "Amethyst",
-    MinimizeKey = Enum.KeyCode.LeftControl
+    -- In external/hidden mode LeftControl must NOT pop the in-game menu up (you drive everything
+    -- from hub_external.py). Unknown never matches a real keypress, so it disables the toggle.
+    MinimizeKey = START_HIDDEN and Enum.KeyCode.Unknown or Enum.KeyCode.LeftControl
 })
+
+-- External mode (loaded by fluent_hub_hidden.lua): the external app drives everything, so the
+-- in-game window should never flash up and no toast notifications should show. Hide it the
+-- instant it's created - before any tab is built - and no-op Fluent:Notify for the whole session.
+-- (LeftControl / the external's show button still bring the menu up when you actually want it.)
+if START_HIDDEN then
+    Fluent.Notify = function() end
+    pcall(function() Window.Root.Visible = false end)
+    pcall(function() Window.Minimized = true end)
+    pcall(function() Fluent:ToggleAcrylic(false) end)
+end
 
 -- Lucide icon names: https://lucide.dev/icons/
 local Tabs = {
@@ -86,11 +169,23 @@ do
         	-- saved per action.
         	Lead = { Shoot = 0.015, Dunk = 0.008 },
         	AutoTune = true, -- adjust Lead after each release from where the meter froze
-        	TuneRate = 0.25, -- how much of each release's error to correct
-        	MaxLead = 0.04,  -- clamp for the auto-tuned lead (seconds)
+        	TuneRate = 0.35, -- how much of each release's error to correct
+        	MaxLead = 0.15,  -- clamp for the auto-tuned lead (seconds); raised so high-ping accounts can fully compensate
+        	-- adjust to your ping: release this much of your one-way latency EARLIER (on top of the
+        	-- round-trip the prediction already models). Scales with live ping, so a higher / spikier
+        	-- ping releases sooner and still lands on time; the learned Lead handles the steady offset.
+        	PingLead = 0.5,
         	-- no-meter shots (perfect-release off / rating-based): the game shows a meter of type "None".
         	-- There's nothing to time, so just let go this long after it appears to put the shot up.
         	NoMeterDelay = 0.12,
+        	-- no-meter shots: the game shows NO timing meter for some shots, but still drives meterOffset
+        	-- (a hidden meter). If no MeterEvent arrives within this long after you press (must be past the
+        	-- ~0.33s meter-appear latency so it never misfires on a real meter), we time the hidden meter.
+        	NoMeterTimeout = 0.4,
+        	-- Land slightly BELOW the top so the meter stops just short of full but stays in the green.
+        	-- Fraction of the meter's travel measured down from the peak (0.04 = 4% below the top). The
+        	-- release self-tunes to land here, so with the shoot button HELD it hits this spot every shot.
+        	OffTop = 0.04,
         	Debug = true,
         	-- meterOffset.Y at the very top for each meter type (measured). Unknown types are
         	-- learned: hold one all the way through and it records the top.
@@ -106,10 +201,14 @@ do
         local UIS = game:GetService("UserInputService")
         local Run = game:GetService("RunService")
         local Stats = game:GetService("Stats")
-        local Services = game:GetService("ReplicatedStorage"):WaitForChild("Aero"):WaitForChild("AeroRemoteServices")
-        local InputService = Services:WaitForChild("InputService", 10)
-        if not InputService then return end -- not a court place (queue lobby / menu): no meter here
-        local MeterEvent = Services.GameplayService.Meter
+        -- time-boxed so we never block forever in the menu / lobby - the loader below retries until
+        -- we're actually in a court with the meter remotes streamed in
+        local aero = game:GetService("ReplicatedStorage"):WaitForChild("Aero", 5)
+        local Services = aero and aero:WaitForChild("AeroRemoteServices", 5)
+        local InputService = Services and Services:WaitForChild("InputService", 5)
+        local gameplay = Services and Services:FindFirstChild("GameplayService")
+        local MeterEvent = gameplay and gameplay:FindFirstChild("Meter")
+        if not (InputService and MeterEvent) then return end -- not a court place yet: no meter here
         local lp = Players.LocalPlayer
 
         -- stop any previous copy
@@ -183,11 +282,14 @@ do
         local learnUntil, learnAction -- window to capture the game's own release message
         local recent = {}     -- last few remotes the game fired: { t, remote, args }
         local meterShownAt = 0
+        local greenTargetY    -- this shot's target (peak - OffTop), captured at release
 
         local function now() return workspace:GetServerTimeNow() end
 
         -- on/off state (set by the hub's Auto Release toggle); kept in getgenv so a reload keeps it
         if getgenv().__arEnabled == nil then getgenv().__arEnabled = true end
+        -- Auto Time "Fill Mode": "No Fill" releases a touch short of the top (still green); "Fill" = perfect
+        local function greenOn() return getgenv().__arFillMode == "No Fill" end
         local function arOn() return getgenv().__arEnabled ~= false end
 
         -- an action counts as held when its bind is down or the court AI is holding it
@@ -198,7 +300,8 @@ do
         local function oneWay()
         	local ok, ms = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
         	local ow = (ok and ms or lp:GetNetworkPing() * 1000) / 2000
-        	owAvg = owAvg and (owAvg * 0.9 + ow * 0.1) or ow
+        	-- track ping changes quickly (was 0.9/0.1 - too slow to follow a spike)
+        	owAvg = owAvg and (owAvg * 0.7 + ow * 0.3) or ow
         	return owAvg
         end
 
@@ -263,7 +366,17 @@ do
         		after.y = y
         		return
         	end
-        	if not metering then return end
+        	if not metering then
+        		-- hidden meter (meter UI off): the game drives meterOffset with no MeterEvent. Start
+        		-- timing the moment it rises from the bottom, so even the fast DUNK meter is caught in time.
+        		if math.abs(y) < 0.012 then released = false return end  -- at the bottom: ready for next shot
+        		if released or not (isHeld("Shoot") or isHeld("Dunk")) then return end
+        		metering, samples, dir, after = true, {}, nil, nil
+        		meterType = "Hidden"
+        		action = isHeld("Dunk") and "Dunk" or "Shoot"
+        		meterShownAt = os.clock()
+        		learning = peaks["Hidden"] == nil
+        	end
 
         	local last = samples[#samples]
         	if last then
@@ -285,6 +398,12 @@ do
         	local dist = math.abs(P - after.y)
         	local late = after.fell or after.bounced
         	local err = (late and 1 or -1) * dist / rate
+        	if after.target then
+        		-- green mode: aim is BELOW the top, so the frozen spot vs our target is the real
+        		-- error (no bounce). Tuning drives the lead so green lands where we aimed.
+        		err = dir * (after.y - after.target) / rate
+        		late = err > 0
+        	end
         	local lead = leads[action] or 0
         	if CONFIG.AutoTune then
         		lead = math.clamp(lead - err * CONFIG.TuneRate, -CONFIG.MaxLead, CONFIG.MaxLead)
@@ -303,7 +422,7 @@ do
         	released = true
         	r.remote:FireServer(table.unpack(r.args, 1, r.args.n or #r.args))
         	getgenv().__arLastRelease = os.clock()
-        	after = { y = samples[#samples].y, step = s, fell = false, bounced = false }
+        	after = { y = samples[#samples].y, step = s, fell = false, bounced = false, target = greenTargetY }
         	task.delay(0.5, function()
         		if after then report(rate); after = nil end
         	end)
@@ -311,18 +430,37 @@ do
 
         on(Run.Heartbeat, function()
         	if not arOn() then return end
-        	if not (action and isHeld(action) and metering) or released or learning or #samples < CONFIG.MinSamples then return end
+        	if not (action and metering) or released or learning then return end  -- fire whenever OUR shot meter is up (don't require a detected key-hold)
         	if not releases[action] then return end
-        	local P, s, rate = peaks[meterType], step(), fitRate()
-        	if not (P and s and s > 0 and rate and rate > 0 and dir) then return end
+        	local P = peaks[meterType]
+        	if not (P and dir) then return end
+        	-- Green Timing aims slightly short of the top (in the green); Auto Time aims at the top
+        	if greenOn() then P = P - dir * (CONFIG.OffTop * math.abs(P)); greenTargetY = P else greenTargetY = nil end
+        	local lastY = samples[#samples] and samples[#samples].y
+        	local s = step()
+        	local rate = fitRate()
         	local ow = oneWay()
-        	-- each sample was set on the server about oneWay before it arrived; the smallest
-        	-- prediction has the least jitter
+        	-- PING-AWARE RELEASE: send when the top is within a round-trip of FILL away, so the release
+        	-- lands ON the peak even on a high / spiky ping (130ms+) and even with only a few samples.
+        	-- The old 6-sample prediction couldn't lead far enough on a fast meter, so it sailed to a
+        	-- late / full release. roundTrip = both legs of the ping + an extra PingLead early; the
+        	-- learned lead fine-tunes. Before we can measure the fill rate, fall back to "within a step".
+        	if lastY and s and s > 0 then
+        		if rate and rate > 0 and #samples >= 3 then
+        			local roundTrip = 2 * ow + ow * (CONFIG.PingLead or 0) - (leads[action] or 0)
+        			if dir * (P - lastY) / rate <= math.max(roundTrip, s / rate) then release(rate, s) return end
+        		elseif dir * (lastY - P) >= -s then
+        			release(rate or 1, s) return
+        		end
+        	end
+        	-- min-jitter refinement: once there are plenty of samples, the smallest prediction over them
+        	-- has the least jitter (a slow meter / low ping has time for this before the round-trip point)
+        	if #samples < CONFIG.MinSamples or not (rate and rate > 0) then return end
         	local peakT = math.huge
         	for _, smp in ipairs(samples) do
         		peakT = math.min(peakT, smp.t - ow + dir * (P - smp.y) / rate)
         	end
-        	if now() >= peakT - ow + (leads[action] or 0) then
+        	if now() >= peakT - ow - ow * (CONFIG.PingLead or 0) + (leads[action] or 0) then
         		release(rate, s)
         	end
         end)
@@ -348,7 +486,7 @@ do
         		if r then
         			local mine = char
         			task.delay(CONFIG.NoMeterDelay or 0.12, function()
-        				if not arOn() or released or not isHeld(a) or getChar() ~= mine then return end
+        				if not arOn() or released or getChar() ~= mine then return end
         				released = true
         				r.remote:FireServer(table.unpack(r.args, 1, r.args.n or #r.args))
         				getgenv().__arLastRelease = os.clock()
@@ -374,6 +512,7 @@ do
         	if not a then return end
         	if gpe and i.UserInputType == Enum.UserInputType.Keyboard then return end
         	held[a] = true
+        	-- (no-meter / hidden-meter shots are started from onOffset the moment the meter rises)
         end)
 
         -- Learn a release: the remote the game fires when you let go of the key yourself. The game's
@@ -445,26 +584,58 @@ do
         	arOn() and "ON" or "OFF", (leads.Shoot or 0) * 1000, (leads.Dunk or 0) * 1000))
     end
     local function loadAutoRelease()
-        if getgenv().__autoReleaseAero then return end -- already running
-        -- (it waits for the court's InputService; does nothing in the lobby / menu)
+        if getgenv().__arLoader then return end -- a loader loop is already running
+        getgenv().__arLoader = true
+        -- KEEP TRYING until it actually loads. startAutoRelease returns early when we're not in a
+        -- court yet (menu / lobby, or the meter remotes haven't streamed in, or we just teleported) -
+        -- so a single attempt often silently did nothing and Auto Time "wasn't timing". Retry every
+        -- couple seconds until it's loaded; stop looping once Auto Time is turned off.
         task.spawn(function()
-            local ok, err = pcall(startAutoRelease)
-            if not ok then
-                Fluent:Notify({ Title = "Auto Time", Content = "error: " .. tostring(err), Duration = 8 })
+            while getgenv().__arEnabled ~= false do
+                if not getgenv().__autoReleaseAero then
+                    local ok, err = pcall(startAutoRelease)
+                    if not ok then
+                        Fluent:Notify({ Title = "Auto Time", Content = "error: " .. tostring(err), Duration = 8 })
+                    end
+                end
+                task.wait(2)
             end
+            getgenv().__arLoader = nil
         end)
     end
 
     local AutoRelease = Tabs.Main:AddToggle("AutoRelease", {
         Title = "Auto Time",
         Description = "Fills the meter and releases at the perfect time",
-        Default = getgenv().__autoReleaseAero ~= nil and getgenv().__arEnabled ~= false,
+        Default = getgenv().__arEnabled ~= false,
     })
     AutoRelease:OnChanged(function()
         local on = Options.AutoRelease.Value
         getgenv().__arEnabled = on
         if on then loadAutoRelease() end
     end)
+
+    -- Main: Fill Mode - how Auto Time releases. Fill = hits the top (perfect/full bar). No Fill =
+    -- releases just short of the peak so the meter doesn't quite fill, but still lands in the green.
+    getgenv().__arFillMode = getgenv().__arFillMode or "Fill"
+    local FillMode = Tabs.Main:AddDropdown("FillMode", {
+        Title = "Fill Mode",
+        Description = "Fill = hits the peak (perfect). No Fill = stops just short of the top, still green.",
+        Values = { "Fill", "No Fill" },
+        Multi = false,
+        Default = (getgenv().__arFillMode == "No Fill") and 2 or 1,
+    })
+    FillMode:OnChanged(function(v)
+        getgenv().__arFillMode = v
+    end)
+
+    -- On every (re)load, rebuild the auto-release engine so edits to its code actually take effect.
+    -- Without this the engine created on the FIRST load keeps running the old code across reloads
+    -- (it lives in getgenv), so config/logic changes silently never apply.
+    if getgenv().__autoReleaseAero then pcall(getgenv().__autoReleaseAero) end
+    getgenv().__autoReleaseAero = nil
+    getgenv().__arLoader = nil
+    if getgenv().__arEnabled ~= false then loadAutoRelease() end
 
     -- Main: Quick Shoot (with the ball, Y / Space shoots for you; Auto Time releases it)
     do
@@ -696,100 +867,115 @@ do
         return nil
     end
 
-    local movement = FindMovement()
+    -- Install the boost hooks. Returns false (keep retrying) until the on-court movement
+    -- module actually exists and is fully spawned; true once hooks are in (or already were).
+    local function installMovementBoost()
+        local movement = FindMovement()
+        if not movement then
+            return false  -- module isn't in memory yet (not on court / just teleported)
+        end
 
-    if not movement then
-        warn("[Movement] LiveMovement not found!")
-    else
         env.LiveMovement = movement
 
         local spring = movement.WalkSpring
         local guard = movement.Types and movement.Types.Guard
-
         if not spring or not guard then
-            warn("[Movement] WalkSpring or Guard missing!")
-        else
-            local originalGetAcceleration = movement.GetAcceleration
-            local originalSetGoal = spring.SetGoal
-            local originalGetLateral = guard.GetLateral
-
-            if type(originalGetAcceleration) ~= "function"
-                or type(originalSetGoal) ~= "function"
-                or type(originalGetLateral) ~= "function" then
-
-                warn("[Movement] Movement functions missing!")
-            else
-                -- ACCELERATION
-                movement.GetAcceleration = function(self, ...)
-                    local acceleration = originalGetAcceleration(self, ...)
-
-                    if Settings.Enabled and type(acceleration) == "number" then
-                        return acceleration * math.clamp(Settings.Acceleration, 1, GetMax())
-                    end
-
-                    return acceleration
-                end
-
-                -- SPEED / SPEED WITH BALL
-                spring.SetGoal = function(self, goal, ...)
-                    if Settings.Enabled and type(goal) == "number" and goal > 0 then
-                        local holdingBall = movement.State:GetAttribute("Basketball") == true
-
-                        local multiplier = holdingBall
-                            and Settings.SpeedWithBall
-                            or Settings.Speed
-
-                        multiplier = math.clamp(tonumber(multiplier) or 1, 1, GetMax())
-
-                        goal = math.min(goal * multiplier, 27)
-                    end
-
-                    return originalSetGoal(self, goal, ...)
-                end
-
-                -- LATERAL DEFENSE
-                guard.GetLateral = function(self, ...)
-                    local lateral = originalGetLateral(self, ...)
-
-                    if Settings.Enabled and type(lateral) == "number" then
-                        local multiplier = math.clamp(Settings.LateralDefense, 1, GetMax())
-                        return math.clamp(lateral * multiplier, 1, 99)
-                    end
-
-                    return lateral
-                end
-
-                -- RESTORE ORIGINAL FUNCTIONS
-                env.MovementBoostRestore = function()
-                    Settings.Enabled = false
-
-                    movement.GetAcceleration = originalGetAcceleration
-                    spring.SetGoal = originalSetGoal
-                    guard.GetLateral = originalGetLateral
-
-                    if env.MovementKeyConnection then
-                        env.MovementKeyConnection:Disconnect()
-                        env.MovementKeyConnection = nil
-                    end
-
-                    env.MovementBoostRestore = nil
-                    env.RestoreLateralDefense = nil
-
-                    print("[Movement] Original movement restored")
-                end
-
-                -- clear a leftover Minus-key binding from an older version
-                if env.MovementKeyConnection then
-                    env.MovementKeyConnection:Disconnect()
-                    env.MovementKeyConnection = nil
-                end
-
-                print("[Movement] Loaded successfully")
-                print("[Movement] Mode:", Settings.Mode)
-                print("[Movement] Max multiplier:", GetMax())
-            end
+            return false  -- rig still spawning; try again
         end
+
+        local originalGetAcceleration = movement.GetAcceleration
+        local originalSetGoal = spring.SetGoal
+        local originalGetLateral = guard.GetLateral
+        if type(originalGetAcceleration) ~= "function"
+            or type(originalSetGoal) ~= "function"
+            or type(originalGetLateral) ~= "function" then
+            return false  -- functions not ready yet; try again
+        end
+
+        -- already wrapped this session? don't stack a second wrapper on our own
+        if env.MovementBoostRestore then
+            return true
+        end
+
+        -- ACCELERATION
+        movement.GetAcceleration = function(self, ...)
+            local acceleration = originalGetAcceleration(self, ...)
+            if Settings.Enabled and type(acceleration) == "number" then
+                return acceleration * math.clamp(Settings.Acceleration, 1, GetMax())
+            end
+            return acceleration
+        end
+
+        -- SPEED / SPEED WITH BALL
+        spring.SetGoal = function(self, goal, ...)
+            if Settings.Enabled and type(goal) == "number" and goal > 0 then
+                local holdingBall = movement.State:GetAttribute("Basketball") == true
+                local multiplier = holdingBall and Settings.SpeedWithBall or Settings.Speed
+                multiplier = math.clamp(tonumber(multiplier) or 1, 1, GetMax())
+                goal = math.min(goal * multiplier, 27)
+            end
+            return originalSetGoal(self, goal, ...)
+        end
+
+        -- LATERAL DEFENSE
+        -- NOTE: base lateral is already ~91 (it's a 0-99-style rating), so the old hard clamp to
+        -- 99 meant even a 2x+ slider only moved you 91->99 (~9%) - which is why Lateral "felt"
+        -- dead while Speed/Accel (no binding clamp) worked. Let the multiplier through, bounded by
+        -- 99*GetMax() so the clamp only guards against a garbage original, never the boost itself.
+        guard.GetLateral = function(self, ...)
+            local lateral = originalGetLateral(self, ...)
+            if Settings.Enabled and type(lateral) == "number" then
+                local multiplier = math.clamp(Settings.LateralDefense, 1, GetMax())
+                return math.clamp(lateral * multiplier, 1, 99 * GetMax())
+            end
+            return lateral
+        end
+
+        -- RESTORE ORIGINAL FUNCTIONS
+        env.MovementBoostRestore = function()
+            Settings.Enabled = false
+            movement.GetAcceleration = originalGetAcceleration
+            spring.SetGoal = originalSetGoal
+            guard.GetLateral = originalGetLateral
+            if env.MovementKeyConnection then
+                env.MovementKeyConnection:Disconnect()
+                env.MovementKeyConnection = nil
+            end
+            env.MovementBoostRestore = nil
+            env.RestoreLateralDefense = nil
+            print("[Movement] Original movement restored")
+        end
+
+        -- clear a leftover Minus-key binding from an older version
+        if env.MovementKeyConnection then
+            env.MovementKeyConnection:Disconnect()
+            env.MovementKeyConnection = nil
+        end
+
+        print("[Movement] Loaded successfully")
+        print("[Movement] Mode:", Settings.Mode)
+        print("[Movement] Max multiplier:", GetMax())
+        return true
     end
+
+    -- Retry until the on-court movement module exists. It only spawns while you're actually
+    -- on the court, and after a teleport it appears a beat AFTER the game loads - so the old
+    -- one-shot FindMovement() at load time missed it ("LiveMovement not found!" in blacktop)
+    -- and Movement Boost silently never bound. This keeps looking and binds the moment it can.
+    task.spawn(function()
+        local tries = 0
+        while not installMovementBoost() do
+            tries = tries + 1
+            if tries == 1 or tries % 20 == 0 then
+                warn("[Movement] waiting for the on-court movement module... ("..tries.."s)")
+            end
+            if tries > 240 then
+                warn("[Movement] gave up - movement module never appeared (not on a court?)")
+                break
+            end
+            task.wait(1)
+        end
+    end)
 
     -- PLAYER: SCREEN HITBOX
     do
@@ -1002,6 +1188,144 @@ do
         end
     end
 
+end
+
+-- Player: Screen Assist. While it's ON (toggle it with a keybind, default LB), it auto-SETS a
+-- screen the moment you stop giving movement input, and releases it the moment you move again.
+-- "Hold to set a screen" is InputService.Screen:Fire(true/false) in the game, so we hold true
+-- while you're still and send false when you move. Detection is INPUT-based (WASD / left stick),
+-- not velocity, because setting a screen roots you (velocity would read 0 either way). Off-ball
+-- only matters; the server ignores Screen when you have the ball, so no ball check is needed.
+do
+    local env = getgenv()
+    local UIS = game:GetService("UserInputService")
+    local RunService = game:GetService("RunService")
+    local RS = game:GetService("ReplicatedStorage")
+    local lp = game:GetService("Players").LocalPlayer
+
+    -- don't stack duplicate loops/listeners if the hub is re-executed
+    if env.__screenAssistConns then
+        for _, c in ipairs(env.__screenAssistConns) do pcall(function() c:Disconnect() end) end
+    end
+    env.__screenAssistConns = {}
+
+    local ScreenAssist = {
+        Enabled = false,
+        screening = false,   -- are we currently holding a screen
+        stoppedAt = nil,     -- when we last became still
+        Delay = 0.1,         -- stand still this long before the screen sets (seconds)
+        KeyName = "ButtonL1",-- the hold key (changeable); LB on Xbox
+        keyHeld = false,     -- is the hold key currently down
+    }
+
+    local ScreenToggle           -- forward decls (defined below, used in callbacks above them)
+    local function setScreen(on)
+        if ScreenAssist.screening == on then return end
+        ScreenAssist.screening = on
+        local aero = RS:FindFirstChild("Aero")
+        local ars = aero and aero:FindFirstChild("AeroRemoteServices")
+        local inp = ars and ars:FindFirstChild("InputService")
+        local r = inp and inp:FindFirstChild("Screen")
+        if r then pcall(function() r:FireServer(on) end) end
+    end
+
+    local ScreenAssistSection = Tabs.Player:AddSection("Screen Assist")
+
+    ScreenToggle = ScreenAssistSection:AddToggle("ScreenAssist", {
+        Title = "Screen Assist",
+        Description = "Turn on, then HOLD the key below - while held you auto-screen whenever you stop moving",
+        Default = false
+    })
+    ScreenToggle:OnChanged(function(v)
+        ScreenAssist.Enabled = v
+        if not v and ScreenAssist.screening then setScreen(false) end
+    end)
+
+    -- Changeable HOLD key (default LB). You hold it to arm the assist and let go to stop. Our own
+    -- listener tracks the hold on keyboard AND controller; Fluent is just the rebinding UI.
+    local ScreenKeybind
+    pcall(function()
+        ScreenKeybind = ScreenAssistSection:AddKeybind("ScreenAssistKey", {
+            Title = "Hold Key",
+            Mode = "Hold",
+            Default = "ButtonL1",
+            Callback = function(held)
+                ScreenAssist.keyHeld = held and true or false
+            end,
+            ChangedCallback = function(newKey)
+                if type(newKey) == "string" and newKey ~= "" then
+                    ScreenAssist.KeyName = newKey
+                    ScreenAssist.keyHeld = false
+                end
+            end,
+        })
+    end)
+    if ScreenKeybind and type(ScreenKeybind.Value) == "string" and ScreenKeybind.Value ~= "" then
+        ScreenAssist.KeyName = ScreenKeybind.Value
+    end
+
+    ScreenAssistSection:AddSlider("ScreenAssistDelay", {
+        Title = "Set Delay",
+        Description = "How long you stand still before the screen sets (ms)",
+        Default = 100,
+        Min = 0,
+        Max = 500,
+        Rounding = 0,
+        Callback = function(value)
+            ScreenAssist.Delay = math.clamp((tonumber(value) or 100) / 1000, 0, 0.5)
+        end
+    })
+
+    -- our own HOLD tracking: sets keyHeld for the bound key on BOTH keyboard and controller, so LB
+    -- works on Xbox regardless of Fluent. Press = held, release = not held.
+    local function keyName(input)
+        return input.KeyCode ~= Enum.KeyCode.Unknown and input.KeyCode.Name or input.UserInputType.Name
+    end
+    table.insert(env.__screenAssistConns, UIS.InputBegan:Connect(function(input, gpe)
+        if keyName(input) ~= ScreenAssist.KeyName then return end
+        if gpe and input.UserInputType == Enum.UserInputType.Keyboard then return end -- typing in a box
+        ScreenAssist.keyHeld = true
+    end))
+    table.insert(env.__screenAssistConns, UIS.InputEnded:Connect(function(input)
+        if keyName(input) ~= ScreenAssist.KeyName then return end
+        ScreenAssist.keyHeld = false
+    end))
+
+    -- stop-detection: no movement input = still. Left stick deadzone 0.15 so drift doesn't count.
+    local MOVE_KEYS = { Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D }
+    local function isMoving()
+        for _, k in ipairs(MOVE_KEYS) do
+            if UIS:IsKeyDown(k) then return true end
+        end
+        local ok, st = pcall(function() return UIS:GetGamepadState(Enum.UserInputType.Gamepad1) end)
+        if ok and type(st) == "table" then
+            for _, o in ipairs(st) do
+                if o.KeyCode == Enum.KeyCode.Thumbstick1 and o.Position.Magnitude > 0.15 then return true end
+            end
+        end
+        return false
+    end
+    local function myChar()
+        local chars = workspace:FindFirstChild("Characters")
+        return chars and chars:FindFirstChild(lp.Name)
+    end
+
+    table.insert(env.__screenAssistConns, RunService.Heartbeat:Connect(function()
+        if not (ScreenAssist.Enabled and ScreenAssist.keyHeld) or not myChar() then
+            if ScreenAssist.screening then setScreen(false) end
+            ScreenAssist.stoppedAt = nil
+            return
+        end
+        if isMoving() then
+            if ScreenAssist.screening then setScreen(false) end
+            ScreenAssist.stoppedAt = nil
+        else
+            ScreenAssist.stoppedAt = ScreenAssist.stoppedAt or os.clock()
+            if not ScreenAssist.screening and os.clock() - ScreenAssist.stoppedAt >= ScreenAssist.Delay then
+                setScreen(true)
+            end
+        end
+    end))
 end
 
 -- Defense: Block Assist (Y only reaches the game when a nearby opponent is shooting or the ball is loose)
@@ -1654,6 +1978,195 @@ do
     end
 end
 
+-- Defense: Steal / Block Reach (experimental)
+-- Steal and block are decided by the server from where it thinks you are, and your position
+-- is sent in a packed packet you can't safely rewrite. What you CAN do is close the gap for
+-- real: the instant you press steal (or jump to contest a shot), this bursts your body toward
+-- the nearest ball handler / shooter for a few frames through the game's own movement, so the
+-- server sees you in range. Capped at the game's max speed, so it reads as a hard reach-in,
+-- not a teleport. Only fires when there's a valid target nearby - normal steals/jumps are
+-- untouched.
+do
+    local env = getgenv()
+    if env.RestoreReach then pcall(env.RestoreReach) end
+
+    local Players = game:GetService("Players")
+    local RS = game:GetService("ReplicatedStorage")
+    local lp = Players.LocalPlayer
+
+    local SPEED = 27 -- studs/s; the game zeroes any velocity above ~27.5
+    local Reach = {
+        Steal = false,
+        Block = false,
+        Range = 14,     -- studs: how far a target can be to assist
+        Stop = 3.5,     -- stop closing once this near the target
+        Studs = 5,      -- how many studs the burst closes (window = Studs / SPEED)
+    }
+    local reachUntil = 0
+    local reachTarget = nil  -- BasePart to close toward
+    local function window() return Reach.Studs / SPEED end
+
+    local ReachSection = Tabs.Defense:AddSection("Reach")
+
+    local StealReachToggle = ReachSection:AddToggle("StealReach", {
+        Title = "Steal Reach",
+        Description = "On a steal, lunge toward the nearest ball handler so it connects from farther",
+        Default = false
+    })
+    StealReachToggle:OnChanged(function(v) Reach.Steal = v end)
+
+    local BlockReachToggle = ReachSection:AddToggle("BlockReach", {
+        Title = "Block Reach",
+        Description = "Jumping near a shot lunges you toward it to contest",
+        Default = false
+    })
+    BlockReachToggle:OnChanged(function(v) Reach.Block = v end)
+
+    ReachSection:AddSlider("ReachRange", {
+        Title = "Reach Range",
+        Description = "How far a target can be to assist (studs)",
+        Default = Reach.Range, Min = 6, Max = 30, Rounding = 0,
+        Callback = function(val) Reach.Range = tonumber(val) or 14 end
+    })
+
+    ReachSection:AddSlider("ReachPower", {
+        Title = "Reach Power",
+        Description = "How far the lunge closes in (studs); more = more reach, less legit",
+        Default = Reach.Studs, Min = 2, Max = 12, Rounding = 0,
+        Callback = function(val) Reach.Studs = tonumber(val) or 5 end
+    })
+
+    -- target helpers
+    local function getRoot(model)
+        return model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+    end
+    local function myChar()
+        local chars = workspace:FindFirstChild("Characters")
+        return chars and chars:FindFirstChild(lp.Name)
+    end
+    local function myRoot() local m = myChar() return m and getRoot(m) end
+    local function teammate(m)
+        local mine = myChar()
+        local t, mt = m:GetAttribute("Team"), mine and mine:GetAttribute("Team")
+        if type(t) == "number" and type(mt) == "number" then return t ~= 0 and t == mt end
+        return false
+    end
+    local function hasBall(m)
+        local a = m:FindFirstChild("Attributes")
+        local bv = a and a:FindFirstChild("Basketball")
+        return (bv and bv.Value ~= nil) or m:GetAttribute("Basketball") == true
+    end
+    local SHOT_ACTIONS = { Shooting = true, Dunking = true, ContactLayup = true, ClutchLayup = true }
+
+    local function nearest(pred)
+        local root = myRoot(); if not root then return nil end
+        local best, bestd
+        local chars = workspace:FindFirstChild("Characters")
+        if chars then
+            for _, m in ipairs(chars:GetChildren()) do
+                if m:IsA("Model") and m.Name ~= lp.Name and not teammate(m) and pred(m) then
+                    local r = getRoot(m)
+                    if r then
+                        local d = (r.Position - root.Position).Magnitude
+                        if d <= Reach.Range and (not bestd or d < bestd) then best, bestd = r, d end
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    local function nearestLooseBall()
+        local root = myRoot(); if not root then return nil end
+        local folder = workspace:FindFirstChild("Basketballs")
+        if not folder then return nil end
+        local best, bestd
+        for _, b in ipairs(folder:GetChildren()) do
+            if b:IsA("BasePart") then
+                local d = (b.Position - root.Position).Magnitude
+                if d <= Reach.Range and (not bestd or d < bestd) then best, bestd = b, d end
+            end
+        end
+        return best
+    end
+
+    local function triggerSteal()
+        if not Reach.Steal then return end
+        local t = nearest(hasBall)
+        if t then reachTarget = t; reachUntil = os.clock() + window() end
+    end
+    local function triggerBlock()
+        if not Reach.Block then return end
+        local t = nearest(function(m) return SHOT_ACTIONS[m:GetAttribute("Action")] end) or nearestLooseBall()
+        if t then reachTarget = t; reachUntil = os.clock() + window() end
+    end
+
+    -- fire off the game's own Steal / Jump remotes (the real moment you press the button)
+    -- WaitForChild, NOT a direct index: right after a teleport InputService can replicate a beat
+    -- late, and a direct index there errored ("InputService is not a valid member...") and aborted
+    -- the ENTIRE hub load - so nothing past here ran, including SaveManager:LoadAutoloadConfig()
+    -- at the end that restores your toggles (Block Assist / Movement). That abort is why those
+    -- features silently died after loading into a blacktop match.
+    local __aero = RS:FindFirstChild("Aero")
+    local __ars = __aero and __aero:WaitForChild("AeroRemoteServices", 10)
+    local __inp = __ars and __ars:WaitForChild("InputService", 10)
+    local StealRemote = __inp and __inp:FindFirstChild("Steal")
+    local JumpRemote = __inp and __inp:FindFirstChild("Jump")
+    env.__reachOnFire = function(self)
+        if self == StealRemote then triggerSteal()
+        elseif self == JumpRemote then triggerBlock() end
+    end
+    if not env.__reachHooked then
+        env.__reachHooked = true
+        local old
+        old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local f = env.__reachOnFire
+            if f and getnamecallmethod() == "FireServer" and not checkcaller() then
+                pcall(f, self)
+            end
+            return old(self, ...)
+        end))
+    end
+
+    -- carry the body toward the target during the window, through the movement integrator
+    -- (same hook point Dribble Glide uses; it chains over Glide's wrapper if that's present)
+    local movement = env.LiveMovement
+    local base = type(movement) == "table" and movement.Types and movement.Types.Base
+    if type(base) ~= "table" or type(base.UpdateVelocity) ~= "function" then
+        warn("[Reach] movement not found (Movement Boost finds it)")
+    else
+        local prev = base.UpdateVelocity
+        local warned = false
+        local function lunge(self)
+            if os.clock() >= reachUntil or not reachTarget or not reachTarget.Parent then return end
+            local mv = self.Movement
+            local root = mv and mv.Root
+            if not root then return end
+            local to = reachTarget.Position - root.Position
+            to = Vector3.new(to.X, 0, to.Z)
+            local dist = to.Magnitude
+            if dist <= Reach.Stop then reachUntil = 0; return end
+            local speed = math.min(SPEED, dist * 12) -- SPEED cap, ease off as you arrive
+            mv.MovementVelocity.Velocity = to.Unit * speed
+        end
+        base.UpdateVelocity = function(self, ...)
+            local r = table.pack(prev(self, ...))
+            local ok, err = pcall(lunge, self)
+            if not ok and not warned then warned = true; warn("[Reach] " .. tostring(err)) end
+            return table.unpack(r, 1, r.n)
+        end
+        -- (base.UpdateVelocity is reset to original by Dribble Glide's restore on reload, which
+        -- runs before this block re-wraps, so the chain never stacks across executions.)
+        env.RestoreReach = function()
+            Reach.Steal = false
+            Reach.Block = false
+            reachUntil = 0
+            env.__reachOnFire = nil
+            env.RestoreReach = nil
+        end
+    end
+end
+
 -- Misc: Fake Lag / Desync
 -- Your character is sent to the server ~60 times a second through
 -- ReplicatedStorage.Replication (an unreliable remote, so dropped packets are expected).
@@ -1679,6 +2192,9 @@ do
         SwitchLag = false,
         SwitchLagTime = 0.3, -- seconds frozen after each regular hand switch
         SwitchLagUntil = 0,
+        TapLag = false,
+        TapLagTime = 1.0, -- seconds frozen each time you tap the key (LB)
+        TapLagUntil = 0,
     }
     local lastSent = 0
 
@@ -1689,6 +2205,7 @@ do
         if NetSettings.DribbleLag and os.clock() < NetSettings.DribbleLagUntil then return true end
         if NetSettings.PostLag and os.clock() < NetSettings.PostLagUntil then return true end
         if NetSettings.SwitchLag and os.clock() < NetSettings.SwitchLagUntil then return true end
+        if NetSettings.TapLag and os.clock() < NetSettings.TapLagUntil then return true end
         if NetSettings.FakeLag then
             local now = os.clock()
             if now - lastSent < NetSettings.Interval then
@@ -1830,6 +2347,42 @@ do
         end
     })
 
+    -- TAP LAG: tap LB (Xbox) / Left Shift (keyboard) to lag for a moment on demand
+    local TAP_KEYS = { Enum.KeyCode.ButtonL1, Enum.KeyCode.LeftShift }
+    local tapKeySet = {}
+    for _, k in ipairs(TAP_KEYS) do tapKeySet[k] = true end
+
+    local TapLagToggle = NetSection:AddToggle("TapLag", {
+        Title = "Tap Lag (LB)",
+        Description = "Tap LB (or Left Shift) to lag for a moment whenever you want",
+        Default = false
+    })
+
+    TapLagToggle:OnChanged(function(value)
+        NetSettings.TapLag = value
+        if not value then NetSettings.TapLagUntil = 0 end
+    end)
+
+    NetSection:AddSlider("TapLagTime", {
+        Title = "Tap Lag Time",
+        Description = "How long each tap lags (milliseconds)",
+        Default = 1000,
+        Min = 100,
+        Max = 3000,
+        Rounding = 0,
+        Callback = function(value)
+            NetSettings.TapLagTime = math.clamp((tonumber(value) or 1000) / 1000, 0.1, 3)
+        end
+    })
+
+    local UIS = game:GetService("UserInputService")
+    local tapConn = UIS.InputBegan:Connect(function(input, gpe)
+        if not NetSettings.TapLag or not tapKeySet[input.KeyCode] then return end
+        -- ignore the keyboard key while typing in a text box
+        if gpe and input.UserInputType == Enum.UserInputType.Keyboard then return end
+        NetSettings.TapLagUntil = os.clock() + NetSettings.TapLagTime
+    end)
+
     -- switch-hand move names from the game's dribble config ("SwitchHand 1", ...)
     local switchMoves = {}
     pcall(function()
@@ -1896,9 +2449,11 @@ do
         NetSettings.DribbleLag = false
         NetSettings.PostLag = false
         NetSettings.SwitchLag = false
+        NetSettings.TapLag = false
         for _, c in ipairs(conns) do c:Disconnect() end
         table.clear(conns)
         if charConn then charConn:Disconnect() end
+        if tapConn then tapConn:Disconnect() end
         env.RestoreDribbleLag = nil
     end
 end
@@ -2373,6 +2928,52 @@ do
         stop()
         env.RestoreStreamer = nil
     end
+end
+
+-- Settings: Script (execute on teleport, silent mode)
+do
+    local ScriptSection = Tabs.Settings:AddSection("Script")
+    local TP_OFF = "fluent_hub_tp_off.txt"
+    local SILENT = "fluent_hub_silent.txt"
+
+    local tpOn = true
+    pcall(function() tpOn = not (isfile and isfile(TP_OFF)) end)
+    local TeleportToggle = ScriptSection:AddToggle("ExecuteOnTeleport", {
+        Title = "Execute on Teleport",
+        Description = "Auto re-run the hub after you teleport (e.g. into a match). Turning it ON arms on the next reload.",
+        Default = tpOn,
+    })
+    TeleportToggle:OnChanged(function(v)
+        pcall(function()
+            if v then
+                if isfile and isfile(TP_OFF) and delfile then delfile(TP_OFF) end
+            elseif writefile then
+                writefile(TP_OFF, "1")
+            end
+        end)
+    end)
+
+    local silentOn = false
+    pcall(function() silentOn = (isfile and isfile(SILENT)) or false end)
+    local SilentToggle = ScriptSection:AddToggle("SilentMode", {
+        Title = "Silent Mode",
+        Description = "Hide the pop-up notifications (no 'loaded' toast)",
+        Default = silentOn,
+    })
+    SilentToggle:OnChanged(function(v)
+        pcall(function()
+            if v then
+                if writefile then writefile(SILENT, "1") end
+            elseif isfile and isfile(SILENT) and delfile then
+                delfile(SILENT)
+            end
+        end)
+        if v then
+            Fluent.Notify = function() end
+        else
+            Fluent.Notify = getgenv().__hubRealNotify or Fluent.Notify
+        end
+    end)
 end
 
 -- Settings: theme + config system
