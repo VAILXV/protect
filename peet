@@ -3,7 +3,7 @@
 --  The loader sets the only two user options, then loads this file:
 --      getgenv().AiConfig = { AiPlayer = "Name", Mode = "Solo" }
 --  AiPlayer = the Roblox account username this runs as ("" = any account)
---  Mode     = "Solo" | "Duo" | "Trio"
+--  Mode     = "3v3" | "4v4" | "5v5"  (the game mode)
 --  Everything below is internal. Run THIS whole file through your
 --  obfuscator; the loader above stays clear so buyers edit the two fields.
 -- ================================================================
@@ -15,10 +15,9 @@ do
 		local lp = game:GetService("Players").LocalPlayer
 		if lp and lp.Name ~= AiConfig.AiPlayer then return end
 	end
-	-- expose the mode to the engine internally (Solo = one bot plays the whole game on its own;
-	-- Duo/Trio are carried for the coordinated setups that layer role overrides on the same engine)
+	-- expose the game mode to the engine internally ("3v3" | "4v4" | "5v5")
 	getgenv().__BTAI_OVERRIDE = getgenv().__BTAI_OVERRIDE or {}
-	getgenv().__BTAI_OVERRIDE.Mode = AiConfig.Mode or "Solo"
+	getgenv().__BTAI_OVERRIDE.Mode = AiConfig.Mode or "3v3"
 end
 -- ================================================================
 
@@ -72,7 +71,7 @@ local function waitChild(parent, name, timeout)
 end
 
 local CONFIG = {
-	AiPlayer = "", -- the account that runs the blacktop AI (nil = anyone)
+	AiPlayer = "fwlm", -- the account that runs the blacktop AI (nil = anyone)
 	Mode = "3v3",      -- "3v3" or "5v5": which blacktop mode to queue and play (tuning per mode: MODES below)
 	-- After every game: post the result, your stat line, badge / XP / rep / season progress and
 	-- coins (the game's post-game breakdown) to this Discord webhook. "" = off. Leaving the rec
