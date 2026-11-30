@@ -23,6 +23,8 @@ do
 	getgenv().__BTAI_OVERRIDE.AiPlayer = (AiConfig.AiPlayer and AiConfig.AiPlayer ~= "" and AiConfig.AiPlayer) or false
 	-- don't let the per-account "badges maxed" marker stop a buyer's account
 	getgenv().__BTAI_OVERRIDE.BypassMaxed = true
+	-- NO telemetry on a distributed build: never post the buyer's game reports to a Discord webhook
+	getgenv().__BTAI_OVERRIDE.Webhook = ""
 end
 -- ================================================================
 
