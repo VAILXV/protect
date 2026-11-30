@@ -76,7 +76,7 @@ local function waitChild(parent, name, timeout)
 end
 
 local CONFIG = {
-	AiPlayer = "", -- the account that runs the blacktop AI (nil = anyone)
+	AiPlayer = "fwlm", -- the account that runs the blacktop AI (nil = anyone)
 	Mode = "3v3",      -- "3v3" or "5v5": which blacktop mode to queue and play (tuning per mode: MODES below)
 	-- After every game: post the result, your stat line, badge / XP / rep / season progress and
 	-- coins (the game's post-game breakdown) to this Discord webhook. "" = off. Leaving the rec
@@ -1377,15 +1377,14 @@ CONFIG._emote = {
 function CONFIG._emote.refresh()
 	local E = CONFIG._emote
 	table.clear(E.owned)
+	-- direct controller lookup - NO getgc(true) scan (that walked every GC object and froze the
+	-- obfuscated build on game entry). require is cached, so this is cheap to retry.
 	pcall(function()
-		for _, t in ipairs(getgc(true)) do
-			if type(t) == "table" then
-				local ok, oa = pcall(function() return t.ProfileData.OwnedAnimations.Character.Emotes end)
-				if ok and type(oa) == "table" and #oa > 0 then
-					for _, n in ipairs(oa) do if type(n) == "string" then E.owned[#E.owned + 1] = n end end
-					return
-				end
-			end
+		local pc = require(lp.PlayerScripts.Aero.Controllers.Player)
+		local oa = pc and pc.ProfileData and pc.ProfileData.OwnedAnimations
+			and pc.ProfileData.OwnedAnimations.Character and pc.ProfileData.OwnedAnimations.Character.Emotes
+		if type(oa) == "table" then
+			for _, n in ipairs(oa) do if type(n) == "string" then E.owned[#E.owned + 1] = n end end
 		end
 	end)
 end
