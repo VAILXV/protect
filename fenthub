@@ -1,8 +1,14 @@
 -- slime.cc: Main / Player / Defense / Misc / Settings
 -- Re-running this closes the previous window first.
 
+-- Console output silenced: print/warn are shadowed with no-ops for the whole script (they become
+-- upvalues for every function below), so the hub never writes anything to the console. Delete
+-- these two lines to get the debug logging back.
+local print = function() end
+local warn = function() end
+
 -- Re-arm after every teleport. getgenv() -- and every hook the hub installs into it
--- (Movement Boost, Dribble Glide, Guard Assist, Reach) -- is WIPED on each teleport, so in
+-- (Movement Boost, Dribble Glide, Guard Assist) -- is WIPED on each teleport, so in
 -- blacktop the hub silently dies the instant you load into a match. queue_on_teleport survives
 -- the wipe: it re-runs this file in the fresh server, re-installing every hook (and re-arming
 -- this same block for the next teleport). Safe because re-running closes the old window first.
@@ -97,6 +103,322 @@ do
     pcall(function() silent = (isfile and isfile("fluent_hub_silent.txt")) or false end)
     if silent then Fluent.Notify = function() end end
 end
+
+-- ===== KEY SYSTEM (Lootlabs / loot-link) ===============================
+-- Gate the hub behind a key. The current valid key lives in a raw text file YOU
+-- host (a GitHub repo/Gist "raw" URL or a pastebin raw URL); the hub HttpGets it
+-- and compares it to what the user pasted (and to the key cached on disk).
+--
+-- Set your loot-link's DESTINATION (in the Lootlabs dashboard) to that same raw
+-- key URL. Then finishing the ad steps drops the user straight on the page that
+-- shows the current key - the exact string the hub checks against. With that
+-- setup, rotating every ~24h is ONE edit: change the key in the raw file.
+--
+--   LOCKER_URL   - the loot-link you hand out. Finishing its steps lands the
+--                  user on your key page (the raw file), which shows the key.
+--   KEY_FILE_URL - the raw URL that returns ONLY the current key as plain text.
+--                  This is the hub's source of truth. (Whitespace is trimmed.)
+--
+-- ENABLED stays FALSE until KEY_FILE_URL is filled in, so the hub keeps working
+-- with the gate dormant. Flip it to true once the key file is hosted.
+local KeySystem = {
+    ENABLED      = true,
+    LOCKER_URL   = "https://loot-link.com/s?Gped9v7F",
+    KEY_FILE_URL = "https://raw.githubusercontent.com/VAILXV/jeni/refs/heads/main/key.txt",
+    CACHE_FILE   = "jeni_key.txt", -- last-accepted key, cached on disk between loads
+    -- Tester HWIDs that skip the key system entirely. Compared case-insensitively.
+    -- Add a tester's HWID here (the "HWID" field in the execution webhook shows theirs).
+    WHITELIST = {
+        "057e302f3303919bed8981c3aa56a696b48107b408fdceb99f49f81be133d3e7d46c7645cdd51e6f99bae04ad5d2f15067768f1e89a3c64e8513cb16d1520d39",
+        "4cdd44621e740012e5db3f31e435df7436f030d0ef8cce4faac6cd7c28ceb527cbae561063362e31771bf95ff31fdc62eeaa7ac6052ee30ce897c0d8c4eae7a7",
+        "02ee23161bada65c0810ff56a22609c55978640415e9e945c97abc96fc0826bc",
+    },
+}
+
+local function keyTrim(s)
+    if type(s) ~= "string" then return nil end
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- this client's HWID (same source the execution webhook reports), lowercased + trimmed
+local function getHwid()
+    local hwid
+    pcall(function()
+        hwid = (gethwid and gethwid()) or game:GetService("RbxAnalyticsService"):GetClientId()
+    end)
+    if type(hwid) ~= "string" then return nil end
+    return (keyTrim(hwid) or ""):lower()
+end
+
+-- true if this client's HWID is on the tester whitelist
+local function isWhitelisted()
+    local me = getHwid()
+    if not me or me == "" then return false end
+    for _, h in ipairs(KeySystem.WHITELIST) do
+        if type(h) == "string" and (keyTrim(h) or ""):lower() == me then return true end
+    end
+    return false
+end
+
+-- the current valid key, fetched live from KEY_FILE_URL (nil if the request failed)
+local function fetchValidKey()
+    local body
+    local ok = pcall(function() body = game:HttpGet(KeySystem.KEY_FILE_URL, true) end)
+    if not ok or type(body) ~= "string" then
+        local req = request or http_request or (syn and syn.request)
+        if req then
+            pcall(function()
+                local res = req({ Url = KeySystem.KEY_FILE_URL, Method = "GET" })
+                body = res and res.Body
+            end)
+        end
+    end
+    return keyTrim(body)
+end
+
+local function readStoredKey()
+    local k
+    pcall(function() if isfile and isfile(KeySystem.CACHE_FILE) then k = readfile(KeySystem.CACHE_FILE) end end)
+    return keyTrim(k)
+end
+
+-- returns true if the hub is allowed to load, false if the user bailed unverified
+local function runKeyGate()
+    if not KeySystem.ENABLED then return true end
+
+    -- tester HWIDs skip the key system entirely
+    if isWhitelisted() then return true end
+
+    local valid  = fetchValidKey()  -- remote source of truth (nil if HTTP failed)
+    local stored = readStoredKey()
+
+    -- already holding the current key: pass silently
+    if valid and stored and stored == valid then return true end
+
+    -- teleport reload AND we have a stored key: you verified before the teleport,
+    -- so never re-prompt mid-farm. (No stored key => fall through and gate.)
+    if isTeleportReload and stored and #stored > 0 then return true end
+
+    -- remote fetch failed but a key is cached: fail-open so a transient HTTP
+    -- hiccup can't lock you out. A rotated key still re-gates once fetch works.
+    if not valid and stored and #stored > 0 then return true end
+
+    -- need a key: show a self-contained prompt. This is a plain ScreenGui we build and own, NOT a
+    -- Fluent window. The real Fluent window vanishes on click in this executor (tried it twice), so
+    -- we hand-build a panel styled to match the hub's Amethyst theme instead - it's reliable, and
+    -- nothing but the three buttons below can dismiss it.
+    local verified, cancelled = false, false
+
+    -- a fresh (re)load supersedes any prompt still waiting from a previous run, so repeated
+    -- reloads never stack windows / stuck loops.
+    getgenv().__keyGateGen = (getgenv().__keyGateGen or 0) + 1
+    local myGen = getgenv().__keyGateGen
+    pcall(function() if getgenv().__keyGui then getgenv().__keyGui:Destroy() end end)
+
+    local Players = game:GetService("Players")
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "JENIKeyGate"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 99999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    local parented = false
+    pcall(function() if gethui then gui.Parent = gethui() parented = true end end)
+    if not parented then pcall(function() gui.Parent = game:GetService("CoreGui") parented = true end) end
+    if not parented then gui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui") end
+    getgenv().__keyGui = gui
+
+    -- Amethyst theme palette (matches the hub's Fluent window)
+    local ACCENT   = Color3.fromRGB(141, 118, 204) -- amethyst purple
+    local BG       = Color3.fromRGB(28, 26, 34)
+    local ELEMENT  = Color3.fromRGB(40, 38, 48)
+    local STROKE   = Color3.fromRGB(70, 66, 84)
+    local TEXT     = Color3.fromRGB(236, 234, 244)
+    local SUBTEXT  = Color3.fromRGB(158, 154, 172)
+
+    local function round(obj, r)
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, r or 8)
+        c.Parent = obj
+    end
+    local function stroke(obj, col, trans, th)
+        local s = Instance.new("UIStroke")
+        s.Color = col or STROKE
+        s.Transparency = trans or 0.4
+        s.Thickness = th or 1
+        s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        s.Parent = obj
+        return s
+    end
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromOffset(460, 316)
+    frame.Position = UDim2.fromScale(0.5, 0.5)
+    frame.AnchorPoint = Vector2.new(0.5, 0.5)
+    frame.BackgroundColor3 = BG
+    frame.BorderSizePixel = 0
+    frame.Parent = gui
+    round(frame, 10)
+    stroke(frame, STROKE, 0.3, 1)
+
+    -- soft drop shadow for depth (harmless if the asset doesn't resolve)
+    local shadow = Instance.new("ImageLabel")
+    shadow.BackgroundTransparency = 1
+    shadow.Image = "rbxassetid://6014261993"
+    shadow.ImageColor3 = Color3.fromRGB(0, 0, 0)
+    shadow.ImageTransparency = 0.45
+    shadow.ScaleType = Enum.ScaleType.Slice
+    shadow.SliceCenter = Rect.new(49, 49, 450, 450)
+    shadow.Size = UDim2.new(1, 60, 1, 60)
+    shadow.Position = UDim2.fromScale(0.5, 0.5)
+    shadow.AnchorPoint = Vector2.new(0.5, 0.5)
+    shadow.ZIndex = 0
+    shadow.Parent = frame
+
+    -- a thin accent bar down the left edge, like the hub's accent
+    local accentBar = Instance.new("Frame")
+    accentBar.Size = UDim2.fromOffset(3, 44)
+    accentBar.Position = UDim2.fromOffset(0, 16)
+    accentBar.BackgroundColor3 = ACCENT
+    accentBar.BorderSizePixel = 0
+    accentBar.Parent = frame
+    round(accentBar, 2)
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Size = UDim2.new(1, -40, 0, 26)
+    title.Position = UDim2.fromOffset(20, 16)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 22
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = TEXT
+    title.Text = "JENI"
+    title.Parent = frame
+
+    local subtitle = Instance.new("TextLabel")
+    subtitle.BackgroundTransparency = 1
+    subtitle.Size = UDim2.new(1, -40, 0, 16)
+    subtitle.Position = UDim2.fromOffset(20, 42)
+    subtitle.Font = Enum.Font.Gotham
+    subtitle.TextSize = 13
+    subtitle.TextXAlignment = Enum.TextXAlignment.Left
+    subtitle.TextColor3 = SUBTEXT
+    subtitle.Text = "Key System  -  loot-link"
+    subtitle.Parent = frame
+
+    local divider = Instance.new("Frame")
+    divider.Size = UDim2.new(1, -40, 0, 1)
+    divider.Position = UDim2.fromOffset(20, 68)
+    divider.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    divider.BackgroundTransparency = 0.9
+    divider.BorderSizePixel = 0
+    divider.Parent = frame
+
+    local info = Instance.new("TextLabel")
+    info.BackgroundTransparency = 1
+    info.Size = UDim2.new(1, -40, 0, 44)
+    info.Position = UDim2.fromOffset(20, 80)
+    info.Font = Enum.Font.Gotham
+    info.TextSize = 13
+    info.TextWrapped = true
+    info.LineHeight = 1.1
+    info.TextYAlignment = Enum.TextYAlignment.Top
+    info.TextXAlignment = Enum.TextXAlignment.Left
+    info.TextColor3 = SUBTEXT
+    info.Text = "1. Get Key copies the link - open it in your browser and finish the steps.\n2. Copy the key you're shown, paste it below, and press Check Key."
+    info.Parent = frame
+
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(1, -40, 0, 40)
+    box.Position = UDim2.fromOffset(20, 128)
+    box.BackgroundColor3 = ELEMENT
+    box.BorderSizePixel = 0
+    box.Font = Enum.Font.Gotham
+    box.TextSize = 15
+    box.TextColor3 = TEXT
+    box.PlaceholderColor3 = Color3.fromRGB(120, 116, 134)
+    box.PlaceholderText = "paste your key here"
+    box.Text = ""
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.ClearTextOnFocus = false
+    box.Parent = frame
+    round(box, 6)
+    stroke(box, STROKE, 0.3, 1)
+    local boxPad = Instance.new("UIPadding")
+    boxPad.PaddingLeft = UDim.new(0, 12)
+    boxPad.PaddingRight = UDim.new(0, 12)
+    boxPad.Parent = box
+    -- focus highlights the field with the accent
+    local boxStroke = box:FindFirstChildOfClass("UIStroke")
+    box.Focused:Connect(function() if boxStroke then boxStroke.Color = ACCENT boxStroke.Transparency = 0 end end)
+    box.FocusLost:Connect(function() if boxStroke then boxStroke.Color = STROKE boxStroke.Transparency = 0.3 end end)
+
+    local status = Instance.new("TextLabel")
+    status.BackgroundTransparency = 1
+    status.Size = UDim2.new(1, -40, 0, 18)
+    status.Position = UDim2.fromOffset(20, 176)
+    status.Font = Enum.Font.GothamMedium
+    status.TextSize = 13
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.TextColor3 = Color3.fromRGB(200, 120, 120)
+    status.Text = ""
+    status.Parent = frame
+
+    -- filled = accent primary button; outlined = subtle secondary
+    local function mkButton(text, x, y, w, filled)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0, w, 0, 40)
+        b.Position = UDim2.fromOffset(x, y)
+        b.BackgroundColor3 = filled and ACCENT or ELEMENT
+        b.BorderSizePixel = 0
+        b.AutoButtonColor = true
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 14
+        b.TextColor3 = filled and Color3.fromRGB(252, 251, 255) or TEXT
+        b.Text = text
+        b.Parent = frame
+        round(b, 6)
+        if not filled then stroke(b, STROKE, 0.3, 1) end
+        return b
+    end
+
+    local getBtn   = mkButton("Get Key  (copy link)", 20, 212, 420, false)
+    local checkBtn = mkButton("Check Key", 20, 260, 300, true)
+    local closeBtn = mkButton("Close", 332, 260, 108, false)
+
+    getBtn.MouseButton1Click:Connect(function()
+        pcall(function() if setclipboard then setclipboard(KeySystem.LOCKER_URL) end end)
+        status.TextColor3 = Color3.fromRGB(150, 180, 150)
+        status.Text = "Link copied - paste it in your browser."
+    end)
+
+    checkBtn.MouseButton1Click:Connect(function()
+        local entered = keyTrim(box.Text)
+        local current = fetchValidKey() or valid -- re-fetch in case it rotated
+        if current and entered and entered ~= "" and entered == current then
+            pcall(function() writefile(KeySystem.CACHE_FILE, entered) end)
+            status.TextColor3 = Color3.fromRGB(150, 200, 150)
+            status.Text = "Key accepted - loading..."
+            verified = true
+        else
+            status.TextColor3 = Color3.fromRGB(210, 120, 120)
+            status.Text = "That key isn't valid - grab a fresh one."
+        end
+    end)
+
+    closeBtn.MouseButton1Click:Connect(function() cancelled = true end)
+
+    repeat task.wait() until verified or cancelled or getgenv().__keyGateGen ~= myGen
+    pcall(function() gui:Destroy() end)
+    if getgenv().__keyGui == gui then getgenv().__keyGui = nil end
+    return verified
+end
+
+if not runKeyGate() then
+    pcall(function() Fluent:Notify({ Title = "JENI", Content = "Key not verified - closing.", Duration = 4 }) end)
+    do return end
+end
+-- ===== END KEY SYSTEM ===================================================
 
 local Window = Fluent:CreateWindow({
     Title = "JENI",
@@ -259,11 +581,27 @@ do
         	pcall(writefile, PEAKS_FILE, HttpService:JSONEncode(peaks))
         end
 
-        -- How each action is released. Both send Shoot {Shoot=false} (dunk measured in-game); any
-        -- other action added to Binds is learned the first time you let go of it yourself.
+        -- How each action is released. Since 2026-12-06 the game lets go through
+        -- InputService.Release {Shoot=false} (press is Release {Shoot=true, Input="E"}); the old
+        -- InputService.Shoot no longer releases. Dunk assumed the same; any other action added to
+        -- Binds is learned the first time you let go of it yourself.
         getgenv().__arReleases = getgenv().__arReleases or {}
         local releases = getgenv().__arReleases
-        releases.Shoot = { remote = InputService.Shoot, args = { { Shoot = false } } }
+        -- Release guard: no fallback to the old Shoot remote. If Release is gone, the press packet
+        -- grows a field we don't know, the game presses through some other remote, or our shots stop
+        -- coming with a press, Auto Time stops sending anything until reload. Silent: the reason is in
+        -- getgenv().__arBrokenWhy.
+        local RG = { misses = 0, maxMisses = 2, window = 1.0, lastPress = 0, shotOk = true,
+        	keys = { Shoot = true, Input = true, UseSpace = true } }
+        getgenv().__arBrokenWhy = nil
+        local function setBroken(why)
+        	if RG.broken then return end
+        	RG.broken = why
+        	getgenv().__arBrokenWhy = why
+        end
+        local releaseRemote = InputService:FindFirstChild("Release")
+        if not (releaseRemote and releaseRemote:IsA("RemoteEvent")) then setBroken("remote changed") releaseRemote = nil end
+        releases.Shoot = releaseRemote and { remote = releaseRemote, args = { { Shoot = false } } } or nil
         releases.Dunk = releases.Shoot
 
         local keyAction = {}
@@ -283,6 +621,7 @@ do
         local recent = {}     -- last few remotes the game fired: { t, remote, args }
         local meterShownAt = 0
         local greenTargetY    -- this shot's target (peak - OffTop), captured at release
+        local release         -- forward decl: onOffset's turnaround fallback calls it on unlearned meters
 
         local function now() return workspace:GetServerTimeNow() end
 
@@ -290,7 +629,20 @@ do
         if getgenv().__arEnabled == nil then getgenv().__arEnabled = true end
         -- Auto Time "Fill Mode": "No Fill" releases a touch short of the top (still green); "Fill" = perfect
         local function greenOn() return getgenv().__arFillMode == "No Fill" end
-        local function arOn() return getgenv().__arEnabled ~= false end
+        local function arOn() return getgenv().__arEnabled ~= false and not RG.broken and RG.shotOk end
+        -- each shot meter must follow a game press of Release {Shoot=true} (AI-held shots are the
+        -- executor's own press, so they're not checked). 2 shots in a row without one -> stop.
+        local function verifyShot()
+        	if getgenv().__arBotHold then RG.shotOk = true return end
+        	RG.shotOk = os.clock() - RG.lastPress <= RG.window
+        	if RG.shotOk then RG.misses = 0 return end
+        	RG.misses += 1
+        	if RG.misses >= RG.maxMisses then setBroken("no press seen") end
+        end
+        local function remoteOk(r)
+        	if r.remote.Parent ~= InputService then setBroken("remote removed") return false end
+        	return true
+        end
 
         -- an action counts as held when its bind is down or the court AI is holding it
         local function isHeld(a) return held[a] or getgenv().__arBotHold == a end
@@ -372,18 +724,37 @@ do
         		if math.abs(y) < 0.012 then released = false return end  -- at the bottom: ready for next shot
         		if released or not (isHeld("Shoot") or isHeld("Dunk")) then return end
         		metering, samples, dir, after = true, {}, nil, nil
-        		meterType = "Hidden"
+        		verifyShot()
         		action = isHeld("Dunk") and "Dunk" or "Shoot"
+        		-- Post shots (hooks / fades) fill to a DIFFERENT top than a regular hidden shot, so
+        		-- they need their OWN learned peak - sharing one "Hidden" peak mistimed them. Key the
+        		-- peak by whether we're posting up so each is learned and timed on its own curve.
+        		local inPost = char:GetAttribute("InPost") == true
+        		meterType = inPost and "HiddenPost" or "Hidden"
         		meterShownAt = os.clock()
-        		learning = peaks["Hidden"] == nil
+        		learning = peaks[meterType] == nil
+        		if learning and CONFIG.Debug then
+        			print("[AutoRelease] new hidden meter (" .. meterType .. ") - hold one all the way through so it can learn the top")
+        		end
         	end
 
         	local last = samples[#samples]
         	if last then
         		if y == last.y then return end -- repeated value from a merged update
         		if not dir then dir = y < last.y and -1 or 1 end
-        		if dir * (y - last.y) < 0 then -- turned around
-        			if learning then learnPeak(y); learning = false end
+        		if dir * (y - last.y) < 0 then -- turned around (meter hit the top, now coming back)
+        			if learning then
+        				-- First time we've seen this meter type: with no learned peak the predictive
+        				-- loop sat the whole shot out (that's the "sometimes it doesn't time, very
+        				-- late"). We just crossed the top, so release NOW - puts the shot up right at
+        				-- the peak this once - then learn the peak so every later shot of this type is
+        				-- timed ahead instead of skipped.
+        				learnPeak(y)
+        				learning = false
+        				if not released and arOn() and releases[action] then
+        					release(fitRate() or 1, step() or 0)
+        				end
+        			end
         			metering = false
         			return
         		end
@@ -416,9 +787,9 @@ do
         	end
         end
 
-        local function release(rate, s)
+        release = function(rate, s)
         	local r = releases[action]
-        	if not r then return end
+        	if not r or not arOn() or not remoteOk(r) then return end
         	released = true
         	r.remote:FireServer(table.unpack(r.args, 1, r.args.n or #r.args))
         	getgenv().__arLastRelease = os.clock()
@@ -479,6 +850,7 @@ do
         		-- no-meter shot: nothing to time, so just let go to put it up (after a short beat so it
         		-- registers). Covers any shot/dunk the game serves without a timing meter.
         		metering, released = false, false
+        		verifyShot()
         		local a = isHeld("Dunk") and "Dunk" or "Shoot"
         		action = a
         		meterShownAt = os.clock()
@@ -486,7 +858,7 @@ do
         		if r then
         			local mine = char
         			task.delay(CONFIG.NoMeterDelay or 0.12, function()
-        				if not arOn() or released or getChar() ~= mine then return end
+        				if not arOn() or released or getChar() ~= mine or not remoteOk(r) then return end
         				released = true
         				r.remote:FireServer(table.unpack(r.args, 1, r.args.n or #r.args))
         				getgenv().__arLastRelease = os.clock()
@@ -497,6 +869,7 @@ do
         		end
         	elseif show then
         		metering, released, samples, dir, meterType, after = true, false, {}, nil, mType, nil
+        		verifyShot()
         		meterShownAt = os.clock()
         		action = isHeld("Dunk") and "Dunk" or "Shoot"
         		learning = peaks[mType] == nil
@@ -517,7 +890,7 @@ do
 
         -- Learn a release: the remote the game fires when you let go of the key yourself. The game's
         -- own key-up handler may run before ours, so also look back at what it fired just before.
-        local NOISE = { Replication = true, MoveDirection = true, Sprint = true, HoldG = true }
+        local NOISE = { Replication = true, MoveDirection = true, Sprint = true, HoldG = true, Pace = true, Stance = true }
         local function describe(args)
         	local p = {}
         	for i = 1, args.n or #args do
@@ -560,6 +933,18 @@ do
         	local parent = remote.Parent
         	if NOISE[remote.Name] or not parent or parent.Parent ~= Services then return end
         	local args = table.pack(...)
+        	-- release guard: watch the game's own shot presses (table reads only - no method calls here)
+        	local a1 = args[1]
+        	if type(a1) == "table" and a1.Shoot == true and parent == InputService then
+        		if remote == releaseRemote then
+        			RG.lastPress = os.clock()
+        			for k in pairs(a1) do
+        				if not RG.keys[k] then setBroken("new field " .. tostring(k)) break end
+        			end
+        		else
+        			setBroken("moved to " .. remote.Name)
+        		end
+        	end
         	local t = os.clock()
         	task.defer(function()
         		table.insert(recent, { t = t, remote = remote, args = args })
@@ -567,17 +952,20 @@ do
         		if learnUntil and t <= learnUntil then learnRelease(remote, args) end
         	end)
         end
-        if not getgenv().__arHooked2 then
-        	getgenv().__arHooked2 = true
+        -- Plain function, NOT newcclosure: a newcclosure-wrapped __namecall hook never fires in
+        -- this executor build (tested 2026-12-06). New flag name so it installs even in a session
+        -- where the old (dead) newcclosure hook already set __arHooked2.
+        if not getgenv().__arHooked2b then
+        	getgenv().__arHooked2b = true
         	local old
-        	old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        	old = hookmetamethod(game, "__namecall", function(self, ...)
         		local method = getnamecallmethod()
         		if method == "FireServer" and getgenv().__arOnFire2 and not checkcaller() then
         			pcall(getgenv().__arOnFire2, self, ...)
         			setnamecallmethod(method) -- restore in case anything above changed it
         		end
         		return old(self, ...)
-        	end))
+        	end)
         end
 
         print(string.format("[AutoRelease] loaded (%s) - shoot: E/ButtonX, dunk: Space/ButtonY (lead shoot %.1fms, dunk %.1fms)",
@@ -991,7 +1379,7 @@ do
         end
 
         env.ScreenSettings = {
-            Size = 1,
+            Size = 0,
             Enabled = true
         }
 
@@ -1017,13 +1405,13 @@ do
 
         ScreenSection:AddSlider("ScreenHitboxSize", {
             Title = "Screen Hitbox Size",
-            Description = "Multiplier: 1x to 3x",
+            Description = "0 = no hitbox, up to 3x",
             Default = ScreenSettings.Size,
-            Min = 1,
+            Min = 0,
             Max = 3,
             Rounding = 2,
             Callback = function(value)
-                ScreenSettings.Size = math.clamp(value, 1, 3)
+                ScreenSettings.Size = math.clamp(value, 0, 3)
             end
         })
 
@@ -1075,7 +1463,7 @@ do
 
                 if self.State:GetAttribute("Screening") == true then
                     -- Replace the original 0.8 multiplier
-                    return size * math.clamp(tonumber(ScreenSettings.Size) or 1, 1, 3)
+                    return size * math.clamp(tonumber(ScreenSettings.Size) or 0, 0, 3)
                 end
 
                 return result
@@ -1335,7 +1723,8 @@ do
         [112125110590385] = true,
         [87211042847754] = true,
         [80324896626095] = true,
-        [118669925076970] = true, -- Park
+        [118669925076970] = true, -- Park (old)
+        [115491614485922] = true, -- New Park (current)
         [137939444694121] = true, -- Public gym
         [119587547774646] = true, -- Private gym
         [133311125103681] = true, -- Large private gym
@@ -1978,195 +2367,6 @@ do
     end
 end
 
--- Defense: Steal / Block Reach (experimental)
--- Steal and block are decided by the server from where it thinks you are, and your position
--- is sent in a packed packet you can't safely rewrite. What you CAN do is close the gap for
--- real: the instant you press steal (or jump to contest a shot), this bursts your body toward
--- the nearest ball handler / shooter for a few frames through the game's own movement, so the
--- server sees you in range. Capped at the game's max speed, so it reads as a hard reach-in,
--- not a teleport. Only fires when there's a valid target nearby - normal steals/jumps are
--- untouched.
-do
-    local env = getgenv()
-    if env.RestoreReach then pcall(env.RestoreReach) end
-
-    local Players = game:GetService("Players")
-    local RS = game:GetService("ReplicatedStorage")
-    local lp = Players.LocalPlayer
-
-    local SPEED = 27 -- studs/s; the game zeroes any velocity above ~27.5
-    local Reach = {
-        Steal = false,
-        Block = false,
-        Range = 14,     -- studs: how far a target can be to assist
-        Stop = 3.5,     -- stop closing once this near the target
-        Studs = 5,      -- how many studs the burst closes (window = Studs / SPEED)
-    }
-    local reachUntil = 0
-    local reachTarget = nil  -- BasePart to close toward
-    local function window() return Reach.Studs / SPEED end
-
-    local ReachSection = Tabs.Defense:AddSection("Reach")
-
-    local StealReachToggle = ReachSection:AddToggle("StealReach", {
-        Title = "Steal Reach",
-        Description = "On a steal, lunge toward the nearest ball handler so it connects from farther",
-        Default = false
-    })
-    StealReachToggle:OnChanged(function(v) Reach.Steal = v end)
-
-    local BlockReachToggle = ReachSection:AddToggle("BlockReach", {
-        Title = "Block Reach",
-        Description = "Jumping near a shot lunges you toward it to contest",
-        Default = false
-    })
-    BlockReachToggle:OnChanged(function(v) Reach.Block = v end)
-
-    ReachSection:AddSlider("ReachRange", {
-        Title = "Reach Range",
-        Description = "How far a target can be to assist (studs)",
-        Default = Reach.Range, Min = 6, Max = 30, Rounding = 0,
-        Callback = function(val) Reach.Range = tonumber(val) or 14 end
-    })
-
-    ReachSection:AddSlider("ReachPower", {
-        Title = "Reach Power",
-        Description = "How far the lunge closes in (studs); more = more reach, less legit",
-        Default = Reach.Studs, Min = 2, Max = 12, Rounding = 0,
-        Callback = function(val) Reach.Studs = tonumber(val) or 5 end
-    })
-
-    -- target helpers
-    local function getRoot(model)
-        return model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
-    end
-    local function myChar()
-        local chars = workspace:FindFirstChild("Characters")
-        return chars and chars:FindFirstChild(lp.Name)
-    end
-    local function myRoot() local m = myChar() return m and getRoot(m) end
-    local function teammate(m)
-        local mine = myChar()
-        local t, mt = m:GetAttribute("Team"), mine and mine:GetAttribute("Team")
-        if type(t) == "number" and type(mt) == "number" then return t ~= 0 and t == mt end
-        return false
-    end
-    local function hasBall(m)
-        local a = m:FindFirstChild("Attributes")
-        local bv = a and a:FindFirstChild("Basketball")
-        return (bv and bv.Value ~= nil) or m:GetAttribute("Basketball") == true
-    end
-    local SHOT_ACTIONS = { Shooting = true, Dunking = true, ContactLayup = true, ClutchLayup = true }
-
-    local function nearest(pred)
-        local root = myRoot(); if not root then return nil end
-        local best, bestd
-        local chars = workspace:FindFirstChild("Characters")
-        if chars then
-            for _, m in ipairs(chars:GetChildren()) do
-                if m:IsA("Model") and m.Name ~= lp.Name and not teammate(m) and pred(m) then
-                    local r = getRoot(m)
-                    if r then
-                        local d = (r.Position - root.Position).Magnitude
-                        if d <= Reach.Range and (not bestd or d < bestd) then best, bestd = r, d end
-                    end
-                end
-            end
-        end
-        return best
-    end
-
-    local function nearestLooseBall()
-        local root = myRoot(); if not root then return nil end
-        local folder = workspace:FindFirstChild("Basketballs")
-        if not folder then return nil end
-        local best, bestd
-        for _, b in ipairs(folder:GetChildren()) do
-            if b:IsA("BasePart") then
-                local d = (b.Position - root.Position).Magnitude
-                if d <= Reach.Range and (not bestd or d < bestd) then best, bestd = b, d end
-            end
-        end
-        return best
-    end
-
-    local function triggerSteal()
-        if not Reach.Steal then return end
-        local t = nearest(hasBall)
-        if t then reachTarget = t; reachUntil = os.clock() + window() end
-    end
-    local function triggerBlock()
-        if not Reach.Block then return end
-        local t = nearest(function(m) return SHOT_ACTIONS[m:GetAttribute("Action")] end) or nearestLooseBall()
-        if t then reachTarget = t; reachUntil = os.clock() + window() end
-    end
-
-    -- fire off the game's own Steal / Jump remotes (the real moment you press the button)
-    -- WaitForChild, NOT a direct index: right after a teleport InputService can replicate a beat
-    -- late, and a direct index there errored ("InputService is not a valid member...") and aborted
-    -- the ENTIRE hub load - so nothing past here ran, including SaveManager:LoadAutoloadConfig()
-    -- at the end that restores your toggles (Block Assist / Movement). That abort is why those
-    -- features silently died after loading into a blacktop match.
-    local __aero = RS:FindFirstChild("Aero")
-    local __ars = __aero and __aero:WaitForChild("AeroRemoteServices", 10)
-    local __inp = __ars and __ars:WaitForChild("InputService", 10)
-    local StealRemote = __inp and __inp:FindFirstChild("Steal")
-    local JumpRemote = __inp and __inp:FindFirstChild("Jump")
-    env.__reachOnFire = function(self)
-        if self == StealRemote then triggerSteal()
-        elseif self == JumpRemote then triggerBlock() end
-    end
-    if not env.__reachHooked then
-        env.__reachHooked = true
-        local old
-        old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-            local f = env.__reachOnFire
-            if f and getnamecallmethod() == "FireServer" and not checkcaller() then
-                pcall(f, self)
-            end
-            return old(self, ...)
-        end))
-    end
-
-    -- carry the body toward the target during the window, through the movement integrator
-    -- (same hook point Dribble Glide uses; it chains over Glide's wrapper if that's present)
-    local movement = env.LiveMovement
-    local base = type(movement) == "table" and movement.Types and movement.Types.Base
-    if type(base) ~= "table" or type(base.UpdateVelocity) ~= "function" then
-        warn("[Reach] movement not found (Movement Boost finds it)")
-    else
-        local prev = base.UpdateVelocity
-        local warned = false
-        local function lunge(self)
-            if os.clock() >= reachUntil or not reachTarget or not reachTarget.Parent then return end
-            local mv = self.Movement
-            local root = mv and mv.Root
-            if not root then return end
-            local to = reachTarget.Position - root.Position
-            to = Vector3.new(to.X, 0, to.Z)
-            local dist = to.Magnitude
-            if dist <= Reach.Stop then reachUntil = 0; return end
-            local speed = math.min(SPEED, dist * 12) -- SPEED cap, ease off as you arrive
-            mv.MovementVelocity.Velocity = to.Unit * speed
-        end
-        base.UpdateVelocity = function(self, ...)
-            local r = table.pack(prev(self, ...))
-            local ok, err = pcall(lunge, self)
-            if not ok and not warned then warned = true; warn("[Reach] " .. tostring(err)) end
-            return table.unpack(r, 1, r.n)
-        end
-        -- (base.UpdateVelocity is reset to original by Dribble Glide's restore on reload, which
-        -- runs before this block re-wraps, so the chain never stacks across executions.)
-        env.RestoreReach = function()
-            Reach.Steal = false
-            Reach.Block = false
-            reachUntil = 0
-            env.__reachOnFire = nil
-            env.RestoreReach = nil
-        end
-    end
-end
-
 -- Misc: Fake Lag / Desync
 -- Your character is sent to the server ~60 times a second through
 -- ReplicatedStorage.Replication (an unreliable remote, so dropped packets are expected).
@@ -2347,14 +2547,13 @@ do
         end
     })
 
-    -- TAP LAG: tap LB (Xbox) / Left Shift (keyboard) to lag for a moment on demand
-    local TAP_KEYS = { Enum.KeyCode.ButtonL1, Enum.KeyCode.LeftShift }
-    local tapKeySet = {}
-    for _, k in ipairs(TAP_KEYS) do tapKeySet[k] = true end
+    -- TAP LAG: tap a key to lag for a moment on demand. The key is rebindable (default LB),
+    -- just like Screen Assist's hold key.
+    local TapLagKeyName = "ButtonL1"
 
     local TapLagToggle = NetSection:AddToggle("TapLag", {
-        Title = "Tap Lag (LB)",
-        Description = "Tap LB (or Left Shift) to lag for a moment whenever you want",
+        Title = "Tap Lag",
+        Description = "Tap the key below to lag for a moment whenever you want",
         Default = false
     })
 
@@ -2362,6 +2561,26 @@ do
         NetSettings.TapLag = value
         if not value then NetSettings.TapLagUntil = 0 end
     end)
+
+    -- rebindable tap key (default LB). Fluent is just the rebinding UI; our own listener below
+    -- tracks the bound key on BOTH keyboard and controller, so LB works on Xbox regardless.
+    local TapLagKeybind
+    pcall(function()
+        TapLagKeybind = NetSection:AddKeybind("TapLagKey", {
+            Title = "Tap Key",
+            Mode = "Hold",
+            Default = "ButtonL1",
+            Callback = function() end,
+            ChangedCallback = function(newKey)
+                if type(newKey) == "string" and newKey ~= "" then
+                    TapLagKeyName = newKey
+                end
+            end,
+        })
+    end)
+    if TapLagKeybind and type(TapLagKeybind.Value) == "string" and TapLagKeybind.Value ~= "" then
+        TapLagKeyName = TapLagKeybind.Value
+    end
 
     NetSection:AddSlider("TapLagTime", {
         Title = "Tap Lag Time",
@@ -2376,9 +2595,12 @@ do
     })
 
     local UIS = game:GetService("UserInputService")
+    local function tapKeyName(input)
+        return input.KeyCode ~= Enum.KeyCode.Unknown and input.KeyCode.Name or input.UserInputType.Name
+    end
     local tapConn = UIS.InputBegan:Connect(function(input, gpe)
-        if not NetSettings.TapLag or not tapKeySet[input.KeyCode] then return end
-        -- ignore the keyboard key while typing in a text box
+        if not NetSettings.TapLag or tapKeyName(input) ~= TapLagKeyName then return end
+        -- ignore the key while typing in a text box (keyboard only)
         if gpe and input.UserInputType == Enum.UserInputType.Keyboard then return end
         NetSettings.TapLagUntil = os.clock() + NetSettings.TapLagTime
     end)
