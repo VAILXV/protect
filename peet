@@ -78,12 +78,12 @@ local function waitChild(parent, name, timeout)
 end
 
 local CONFIG = {
-	AiPlayer = "https://discord.com/api/webhooks/1567790710286061588/E1fCRp_xfNfyqBMTjeGG3p2VCzDCllq7fcrdcKtwxwQV4sd_NTfRcTr7YDIpGVupLzTN", -- the account that runs the blacktop AI (nil = anyone)
+	AiPlayer = "", -- the account that runs the blacktop AI (nil = anyone)
 	Mode = "3v3",      -- "3v3" or "5v5": which blacktop mode to queue and play (tuning per mode: MODES below)
 	-- After every game: post the result, your stat line, badge / XP / rep / season progress and
 	-- coins (the game's post-game breakdown) to this Discord webhook. "" = off. Leaving the rec
 	-- waits up to WebhookWait seconds for it to go out.
-	Webhook = "", -- distribution build: never ship a real webhook URL (the loader forces it off too)
+	Webhook = "https://discord.com/api/webhooks/1567790710286061588/E1fCRp_xfNfyqBMTjeGG3p2VCzDCllq7fcrdcKtwxwQV4sd_NTfRcTr7YDIpGVupLzTN", -- distribution build: never ship a real webhook URL (the loader forces it off too)
 	WebhookWait = 10,
 	-- coin icon shown beside the Coins value in the webhook. Set this to a custom Discord emoji
 	-- you've uploaded (e.g. "<:coin:1234567890>") to show the game's real coin icon; "" falls back
